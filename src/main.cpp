@@ -78,9 +78,10 @@ enum UiCommandType : uint8_t {
   UI_COMMAND_RECEIVE = 1,
   UI_COMMAND_WRITE = 2,
   UI_COMMAND_FILTER = 3,
+  UI_COMMAND_GETTIME = 4,
   UI_COMMAND_RESTART = 9
 };
-
+constexpr size_t MAX_WS_JSON = 4096;
 struct UiCommand {
   UiCommandType type;
   AsyncWebSocketClient *clientId;
@@ -219,21 +220,200 @@ std::string globalWallClock; // Elke keer dat we CastWallClock() gebruiken vange
 
 unsigned long timeWallClockCasted = 0; // We remmen het tonen van de muurklok af (vanuit loop)
 const unsigned long CLOCK_PUSH_INTERVAL_MS = 60000; // Push wall clock update every 60 seconds
-String htmlHeaderString PROGMEM = "<!DOCTYPE html><html lang=nl><head><title>C3 Bridge</title><link rel='icon' type='image/x-icon' href='/favicon.ico'><meta name='viewport' charset='UTF-8' content='width=device-width, initial-scale=1'>";; // Globale variabele om de HTML header op te slaan
-String htmlCSS;          // Globale variabele om de CSS op te slaan
+String htmlHeaderString PROGMEM = "<!DOCTYPE html><html lang=nl><head><title>Navtex Bridge</title><link rel='icon' type='image/x-icon' href='/favicon.ico'><meta name='viewport' charset='UTF-8' content='width=device-width, initial-scale=1'>";; // Globale variabele om de HTML header op te slaan
+String htmlCSS PROGMEM = R"rawliteral(
+  <style>
+body {
+  font-family: sans-serif;
+  background: #f4f7f6; 
+  padding: 15px;
+}
+
+.container {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 20px;
+}
+.card {
+  background: #fff;
+  padding: 15px;
+  border-radius: 10px;
+  box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+  margin-bottom: 15px;
+}
+.secDiv input {
+  width: 48%;
+  display: inline-block;
+}
+.secDiv input:first-child {
+  margin-right: 4%;
+}
+.box {
+  flex: 1 1 300px;
+  background: #f4f4f4;
+  border: 1px solid #ccc;
+  padding: 20px;
+  border-radius: 8px;
+}
+input[type=text], input[type=password] {
+  width: 100%;
+  padding: 10px;
+  margin: 5px 0;
+  box-sizing: border-box;
+}
+.btn {
+  padding: 10px 20px;
+  background: #007bff;
+  color: #fff;
+  border: none;
+  border-radius: 5px;
+  cursor: pointer;
+  width: 100%;
+}
+.custom-check {
+  display: none;
+}
+
+/* Standaard stijl van de 'knop' (het label) */
+.knop-stijl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 20px;
+  background-color: #f0f0f0;
+  border: 2px solid #ccc;
+  cursor: pointer;
+  border-radius: 5px;
+  transition: all 0.3s;
+}
+
+/* Symbool voor de checkbox (unchecked) */
+.status-icon::before {
+  content: "☐";
+  margin-right: 8px;
+}
+
+/* Het element dat we willen verbergen */
+.content {
+  display: none;
+  margin-top: 20px;
+  padding: 15px;
+  background-color: #e7f3fe;
+  border-left: 6px solid #2196F3;
+}
+
+/* DE MAGIE: Als de checkbox GECHECKED is */
+.custom-check:checked + .knop-stijl {
+  background-color: #4CAF50;
+  color: white;
+  border-color: #388E3C;
+}
+
+.custom-check:checked + .knop-stijl .status-icon::before {
+  content: "☑";
+}
+
+.custom-check:checked ~ .content {
+  display: block;
+}
+
+</style>
+</head><body>
+  )rawliteral";  // Globale variabele om de CSS op te slaan
 String htmlSafeModeHeader; // Globale variabele om de Safe Mode header op te slaan
 String htmlWifiConfig;   // Globale variabele om het WiFi Config formulier op te slaan
 String htmlDeviceHeader;   // Globale variabele om de WiFi Config HTML op te slaan
-String htmlUartSend;     // Globale variabele om de UART Send HTML op te slaan
-String htmlLog;          // Globale variabele om de Log HTML op te slaan
+String htmlUartSend PROGMEM = R"rawliteral(
+<div class='container'><div class='box'>
+  <h3>📤 UART Command</h3>
+  <!-- Toggle: UART Command -->
+  <input type="checkbox" id="uartToggle" class="custom-check">
+  <label for="uartToggle" class="knop-stijl">
+    <span class="status-icon"></span>
+    Toon UART opties
+  </label>
+  <div class="content"><p>Command:</p>
+  <form onsubmit="sendUartCommand(event); return false;">
+    <label><input type='text' name='t' id='command' placeholder='Typ bericht naar hardware...' maxlength="64"></label>
+    <input type='submit' class='btn' value='Verzenden'>
+  </form>
+  </div>
+</div>
+)rawliteral"; // Globale variabele om de UART Send HTML op te slaan
+String htmlLog PROGMEM = R"rawliteral(
+<div class='box'>
+  <h3>📟 Seriële Monitor</h3><br><button onclick="clearLog()">Clear Log</button>
+  <div id='logArea' class='box'>)rawliteral" + eventLog + R"rawliteral(</div>
+</div>
+</body></html>
+)rawliteral"; // Globale variabele om de Log HTML op te slaan
 String htmlJavascriptFunction PROGMEM = R"rawliteral(
 <script>
+<!-- clockFaces -->
+const clockFaces = [
+  "\u{1F55B}", "\u{1F567}", // 12:00, 12:30
+  "\u{1F550}", "\u{1F55C}", // 1:00, 1:30
+  "\u{1F551}", "\u{1F55D}", // 2:00, 2:30
+  "\u{1F552}", "\u{1F55E}", // 3:00, 3:30
+  "\u{1F553}", "\u{1F55F}", // 4:00, 4:30
+  "\u{1F554}", "\u{1F560}", // 5:00, 5:30
+  "\u{1F555}", "\u{1F561}", // 6:00, 6:30
+  "\u{1F556}", "\u{1F562}", // 7:00, 7:30
+  "\u{1F557}", "\u{1F563}", // 8:00, 8:30
+  "\u{1F558}", "\u{1F564}", // 9:00, 9:30
+  "\u{1F559}", "\u{1F565}", // 10:00, 10:30
+  "\u{1F55A}", "\u{1F566}"  // 11:00, 11:30
+];
+let timeOffset = 0;
+let clockRefreshInterval = null;
+function receiveHostTime(hostTimeMs) {
+  hostTimeMs = Number(hostTimeMs);
+  if (!Number.isFinite(hostTimeMs)) {
+    console.error("Invalid host time:", hostTimeMs);
+    return;
+  }
+  timeOffset = hostTimeMs - Date.now();
+  if (!clockRefreshInterval) {
+    startLocalClock();
+  }
+}
+function startLocalClock() {
+  function updateClock() {
+    const synchronizedTime = new Date(Date.now() + timeOffset);
+    const hour = synchronizedTime.getHours();
+    const minute = synchronizedTime.getMinutes();
+    const index = (hour % 12) * 2 + (minute >= 30 ? 1 : 0);
+    const timeString = synchronizedTime.toLocaleTimeString("nl-BE", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false
+    });
+    const clock = document.getElementById("clockFace");
+    if (clock) {
+      clock.textContent = `${clockFaces[index]} ${timeString}`;
+    }
+  }
+  updateClock();
+  clockRefreshInterval = window.setInterval(updateClock, 1000);
+}
 let nextRequestId = 1;
 const pendingRequests = new Map();
 const protocol = (location.protocol === 'https:') ? 'wss' : 'ws';
-const handlers = {logArea: addToLogHandler, clockFace: updateElementHandler, msgList: updateElementHandler, measureHistory: measureHistoryHandler};
+const handlers = {logArea: addToLogHandler, clockFace: updateElementHandler, filterFace: updateElementHandler, msgList: updateElementHandler, measureHistory: measureHistoryHandler};
 const socket = new WebSocket(protocol + '://' + location.host + '/ws');
-socket.onopen = () => console.log('WebSocket connected');
+socket.onopen = async () => {
+  console.log("WebSocket connected");
+  try {
+    const hostTimeMs = await sendSynchedRequest("gettime", "");
+    receiveHostTime(hostTimeMs); // Converts the payload to Number internally
+  } catch (err) {
+    console.error("Could not sync clock:", err);
+  }
+}
 socket.onmessage = (event) => {
   let msg;
   try {
@@ -248,12 +428,6 @@ socket.onmessage = (event) => {
     return;
   }
 
-  const handler = handlers[msg.window];
-  if (!handler) {
-    console.error("No handler for window:", msg.window);
-    return;
-  }
-
   if (msg.requestId != undefined) {
     // This line implicitely reads and assigns from map, equivalent to
     // const { resolve } = pendingRequests.get(msg.requestId)
@@ -263,17 +437,30 @@ socket.onmessage = (event) => {
       console.warn("No pending request for response:", msg.requestId);
       return;
     }
-
     pendingRequests.delete(msg.requestId);
-    handler(msg.payload, msg.window);
-    pending.resolve(msg);
+    if (msg.status && msg.status === "error") {
+      pending.reject(new Error(msg.payload));
+      return;
+    }
+    pending.resolve(msg.payload);
     return;
   }
 
   // Unsolicited server update
+  const handler = handlers[msg.window];
+  if (!handler) {
+    console.error("No handler for window:", msg.window);
+    return;
+  }
   handler(msg.payload, msg.window);
+}
+socket.onclose = (event) => {
+  console.log("WebSocket closed", event.code, event.reason);
+  setTimeout(connectWebSocket, 2000);
 };
-socket.onclose = () => console.log('WebSocket closed');
+function connectWebSocket() {
+    socket = new WebSocket(`ws://${location.host}/ws`);
+}
 socket.onerror = () => console.log('WebSocket error');
 function addToLogHandler(msg, window) {
   let element;
@@ -287,6 +474,7 @@ function updateElementHandler(thismsg, kind) {
   let element;
   const elementId = {
     clockFace: 'clockFace',
+    filterFace: 'filterFace',
     msgList: 'msgList'
   }[kind];
 
@@ -300,6 +488,29 @@ function clearLog() {
             .getElementById("logArea")
             .innerHTML = "";
 }
+async function requestFilterSynched(event) {
+  event.preventDefault();
+  const form = event.target;
+  // Request for new filterSettings but await the result
+  // otherwise payload will be the element value
+  const station = form.elements["stationSelector_group"].value;
+  const subject = form.elements["subjectIndicator_group"].value;
+  const msgList = document.getElementById("msgList");
+  if (!station || !subject) {
+    console.log("No station or subject selected");
+    msgList.textContent = "Selecteer station en onderwerp.";
+    return;
+  }
+  try {
+    // Wait here upon esp32 response
+    msgList.textContent = "Wacht op antwoord...";
+    const result = await sendSynchedRequest("filter", `${station}|${subject}`);
+    msgList.innerHTML = result;
+  } catch (err) { // Pas de HTML aan bij een fout of timeout
+    msgList.textContent = "Fout na verzenden.";
+    console.error("Error waiting, ", err.message);
+  }
+}            
 async function requestSynched(command, payloadId) {
   // When no payload is required then payloadId is passed as undefined
   // otherwise payload will be the element value
@@ -335,7 +546,7 @@ function sendSynchedRequest(cmd, payload) {
         pendingRequests.delete(requestId);
         reject(new Error("Command timed out"));
       }
-    }, 80000);
+    }, 5000);
   });
 }
 function sendUartCommand(event) {
@@ -405,12 +616,8 @@ function measureHistoryHandler(values) {
 std::string htmlFilterConfig;   // Globale variabele om het NAVTEX Config formulier op te slaan
 std::string htmlNavtexMessageList; // Unnumbered list
 String htmlNavtexMessageListContainer; // Globale variabele om de NAVTEX Message List HTML op te slaan
-std::string UI_RECEIVE_BUTTON = "<div class='box'><button onclick='requestSynched(\"receive\", undefined)'>Ontvang</button></div>"; // Globale variabele om de button om te ontvangen 'aan' en 'af' te zetten
-String UI_RECEIVEFILTER_BUTTON = "Bewaar";
-String htmlDateTimeButton_UI = "<div class='box'><button onclick='window.location=\"/getclock\"'> <span id='clockFace'>HH:MM:SS</span> </button></div>"; // Globale variabele DateTime submit button te decoreren
-std::string htmlConfigurationButton; // Globale variabele om de configuratie buttons HTML op te slaan
 
-// Websocket Helper functions
+// Websocket Helper functions sending to all clients
 void sendWsMessage(
     const char* window,
     const char* payload)
@@ -425,6 +632,32 @@ void sendWsMessage(
   ws.textAll(json);
 }
 
+// Websocket Helper functions sending to original caller
+void sendWsClientMessage(
+    const char* window,
+    const char* payload,
+    AsyncWebSocketClient *client) {
+  if (client) {
+    JsonDocument responseDoc;
+    responseDoc["window"] = window;
+    responseDoc["payload"] = payload;
+
+    size_t required = measureJson(responseDoc);
+    if (required >= MAX_WS_JSON) {
+      Serial.printf("WS payload too large (%u bytes)\n",(unsigned)required);
+      return;
+    }
+    String json;
+    size_t written = serializeJson(responseDoc, json);
+    if (written == 0) {
+      Serial.println("WS serialization failed");
+      return;
+    }
+    client->text(json);
+  } else {
+    Serial.println("Client is gone.");
+  }
+}
 // another sender for measurements; it will avoid converting arrays to strings
 void sendWsMeasureHistory(
     const float values[16])
@@ -448,7 +681,7 @@ void sendWsMeasureHistory(
 }
 
 // a dedicated sender for large blocks
-void sendWsTextBlock(
+void sendWsClientResponse(
     const char* window,
     const std::string& text,
     const uint32_t requestId,
@@ -457,11 +690,6 @@ void sendWsTextBlock(
     Serial.printf("free heap=%u, largest=%u\n",
                 ESP.getFreeHeap(),
                 ESP.getMaxAllocHeap());
-    constexpr size_t MAX_WS_JSON = 4096;
-    if (text.length() > MAX_WS_JSON) {
-      Serial.printf("Text block too large (%u chars)\n",text.length());
-      return;
-    }
     if (client) {
       JsonDocument responseDoc;
 
@@ -474,8 +702,8 @@ void sendWsTextBlock(
         Serial.printf("WS payload too large (%u bytes)\n",(unsigned)required);
         return;
       }
-      char json[MAX_WS_JSON];;
-      size_t written = serializeJson(responseDoc, json, sizeof(json));
+      String json;
+      size_t written = serializeJson(responseDoc, json);
       if (written == 0) {
         Serial.println("WS serialization failed");
         return;
@@ -628,7 +856,7 @@ void createParityOptions() {
   std::string radio    = buildRadioHtml(parityOptions, "parity_group");
 }
 
-void recreateFilterDropdownHtml(std::string& uiReceiveButton) {
+void recreateFilterDropdownHtml() {
   // Build Subject Indicator HTML Dropdown
   std::string subjectIndicatorToFilterStr(myCfg.subjectIndicatorToFilter.c_str());
   selectByValue(subjectIndicators, subjectIndicatorToFilterStr);
@@ -638,34 +866,27 @@ void recreateFilterDropdownHtml(std::string& uiReceiveButton) {
   std::string stationSelectorToFilterStr(myCfg.stationCodeToFilter.c_str());
   selectByValue(stationSelectors, stationSelectorToFilterStr);
   htmlStationSelectorDropdownOptions = buildDropdownHtml(stationSelectors, "stationSelector_group").c_str();
-
-  uiReceiveButton = fmt::format("<div class='box'><button onclick='requestSynched(\"receive\", undefined)'>Ontvang [{}|{}]</button></div>", myCfg.stationCodeToFilter.c_str(), myCfg.subjectIndicatorToFilter.c_str());
 }
 
 void recreateHtmlFilterConfig(std::string& uiFilterConfig) {
-  String thisFilterConfig = R"rawliteral(
-<div class='box'><h3>Filter</h3>
-    <!-- Toggle: Filter -->
+  String thisFilterConfig = R"rawliteral(<br>
+<div class='box'>
     <input type="checkbox" id="filterToggle" class="custom-check">
     <label for="filterToggle" class="knop-stijl">
       <span class="status-icon"></span>
-        <p>
-        <table><tbody><tr><th>Station Filter</th></tr>
-          <tr><td>Station ID:</td><td>)rawliteral"+ myCfg.stationCodeToFilter + R"rawliteral(</td></tr>
-          <tr><td>Onderwerp:</td><td>)rawliteral" + myCfg.subjectIndicatorToFilter + R"rawliteral(</td></tr>
-        </tbody>
-        </table></p>
+        Station Filter [<span id='filterFace'>)rawliteral"+ myCfg.stationCodeToFilter + R"rawliteral(|)rawliteral" + myCfg.subjectIndicatorToFilter + R"rawliteral(</span>]
     </label>
     <div class="content"><p>
-      <form action='/filter' method='POST'>
+      <form id='updateFilter' onsubmit="requestFilterSynched(event)">
         <p>Station</p>)rawliteral" + htmlStationSelectorDropdownOptions + R"rawliteral(
         <p>Subject</p>)rawliteral" + htmlSubjectIndicatorDropdownOptions + R"rawliteral(
         <div class='secDiv'>
-        <input type='submit' class='btn' value=')rawliteral" + UI_RECEIVEFILTER_BUTTON + R"rawliteral(' style='background:#28a745;'>
+        <input type='submit' class='btn' value='Bewaar'>
         </div>
       </form>
     </div>
 </div>
+</div><!-- end of htmlMessageListContainer -->
 )rawliteral";
   uiFilterConfig = thisFilterConfig.c_str();
 }
@@ -849,7 +1070,7 @@ void loadFromFlash() {
   selectByValue(dataBitOptions, dataBitsStr);
   dataBitRadioOptions = buildRadioHtml(dataBitOptions, "dataBits_group");
 
-  recreateFilterDropdownHtml(UI_RECEIVE_BUTTON);
+  recreateFilterDropdownHtml();
   recreateHtmlFilterConfig(htmlFilterConfig);
 }
 
@@ -982,11 +1203,6 @@ void onWsEvent(
     {
         case WS_EVT_CONNECT:
         {
-            if (xSemaphoreTake(eventLogMutex, pdMS_TO_TICKS(20)) == pdTRUE)
-            {
-                logCopy = eventLog;
-                xSemaphoreGive(eventLogMutex);
-            }
             Serial.printf("WS CONNECT %u\n", client->id());
             // Optional: send current log immediately
             // sendHtmlLog(client->id(), logCopy);
@@ -1003,7 +1219,7 @@ void onWsEvent(
             UiCommand cmd{};
             DeserializationError err =
                 deserializeJson(doc, data, len);
-            if (err != DeserializationError::Ok)
+            if (err)
             {
                 Serial.printf(
                     "WS JSON error from %u: %s\n",
@@ -1042,6 +1258,37 @@ void onWsEvent(
                     payload,
                     sizeof(cmd.payload));
             }
+            else if (strcmp(command, "gettime") == 0)
+            {
+                cmd.type = UI_COMMAND_GETTIME;
+                cmd.payload[0] = '\0';
+            }
+            else if (strcmp(command, "write") == 0)
+            {
+                cmd.type = UI_COMMAND_WRITE;
+                const char *payload =
+                    doc["payload"] | "";
+                strlcpy(
+                    cmd.payload,
+                    payload,
+                    sizeof(cmd.payload));
+            }
+            else if (strcmp(command, "filter") == 0)
+            {
+                cmd.type = UI_COMMAND_FILTER;
+                const char *payload =
+                    doc["payload"] | "";
+                if (strlen(payload) == 0) {
+                  addToLog("Filter request does not have valid payload", false);
+                  return;
+                } else {
+                // expected:  %c|%c  to indicate stationCodeToFilter | subjectIndicatorToFilter. Example: T|A
+                strlcpy(
+                    cmd.payload,
+                    payload,
+                    sizeof(cmd.payload));
+                }
+            }
             else
             {
                 Serial.printf(
@@ -1055,6 +1302,11 @@ void onWsEvent(
             {
                 Serial.println(
                     "uiCommandQueue full, command dropped");
+                sendWsClientResponse(
+                    cmd.window,
+                    "Command queue full, command dropped",
+                    cmd.requestId,
+                    client);
             }
             break;
         }
@@ -1083,115 +1335,11 @@ void createHtmlTemplates() {
   // CSS
   // Set page background color based on safe mode status
   String pageBackgroundColor = safeModeActive ? SAFE_MODE_BG_COLOR : NORMAL_BG_COLOR;
-  htmlCSS = R"rawliteral(
-  <style>
-body {
-  font-family: sans-serif;
-  background: )rawliteral" + pageBackgroundColor + R"rawliteral(; 
-  padding: 15px;
-}
-
-.container {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 20px;
-  max-width: 1200px;
-  margin: 0 auto;
-  padding: 20px;
-}
-.card {
-  background: #fff;
-  padding: 15px;
-  border-radius: 10px;
-  box-shadow: 0 2px 5px rgba(0,0,0,0.1);
-  margin-bottom: 15px;
-}
-.secDiv input {
-  width: 48%;
-  display: inline-block;
-}
-.secDiv input:first-child {
-  margin-right: 4%;
-}
-.box {
-  flex: 1 1 300px;
-  background: #f4f4f4;
-  border: 1px solid #ccc;
-  padding: 20px;
-  border-radius: 8px;
-}
-input[type=text], input[type=password] {
-  width: 100%;
-  padding: 10px;
-  margin: 5px 0;
-  box-sizing: border-box;
-}
-.btn {
-  padding: 10px 20px;
-  background: #007bff;
-  color: #fff;
-  border: none;
-  border-radius: 5px;
-  cursor: pointer;
-  width: 100%;
-}
-.custom-check {
-  display: none;
-}
-
-/* Standaard stijl van de 'knop' (het label) */
-.knop-stijl {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 20px;
-  background-color: #f0f0f0;
-  border: 2px solid #ccc;
-  cursor: pointer;
-  border-radius: 5px;
-  transition: all 0.3s;
-}
-
-/* Symbool voor de checkbox (unchecked) */
-.status-icon::before {
-  content: "☐";
-  margin-right: 8px;
-}
-
-/* Het element dat we willen verbergen */
-.content {
-  display: none;
-  margin-top: 20px;
-  padding: 15px;
-  background-color: #e7f3fe;
-  border-left: 6px solid #2196F3;
-}
-
-/* DE MAGIE: Als de checkbox GECHECKED is */
-.custom-check:checked + .knop-stijl {
-  background-color: #4CAF50;
-  color: white;
-  border-color: #388E3C;
-}
-
-.custom-check:checked + .knop-stijl .status-icon::before {
-  content: "☑";
-}
-
-.custom-check:checked ~ .content {
-  display: block;
-}
-
-</style>
-</head><body>
-  )rawliteral";
-
-     if(safeModeActive) {
-       htmlSafeModeHeader = "<h2 style='color:red;'>⚠️ SAFE MODE ACTIEF</h2><p>" + UI_SAFE_MODE_DESC + "</p>";
-       UI_RECEIVE_BUTTON = "<div class='btn'>Receive</div>";
-     } else {
-       htmlSafeModeHeader = "<h2>ESP32-C3 SuperMini Bridge</h2>";
-     }
+  if(safeModeActive) {
+    htmlSafeModeHeader = "<h2 style='color:red;'>⚠️ SAFE MODE ACTIEF</h2><p>" + UI_SAFE_MODE_DESC + "</p>";
+  } else {
+    htmlSafeModeHeader = "<h2>ESP32-C3 SuperMini Bridge</h2>";
+  }
 
   // WiFi Config
   htmlWifiConfig = R"rawliteral(
@@ -1213,6 +1361,7 @@ input[type=text], input[type=password] {
 </div>
 )rawliteral";
 
+String thisWallClock = globalWallClock.c_str();
 htmlDeviceHeader = R"rawliteral(
 <div class='container'><div class='box'>
   <h3>🔧 Instellingen</h3>
@@ -1224,7 +1373,7 @@ htmlDeviceHeader = R"rawliteral(
   </label>
   <div class="content"><p>
   <table><tbody><tr><th>Configuratie</th></tr>
-    <tr><td>)rawliteral"+ htmlDateTimeButton_UI + R"rawliteral(</td><td>Versie:</td><td>)rawliteral" + myCfg.version + R"rawliteral(</td></tr>
+    <tr><td><div class='box'><button onclick='window.location=\"/getclock\"'> <span id='clockFace'>)rawliteral" + thisWallClock + R"rawliteral(</span> </button></div></td><td>Versie:</td><td>)rawliteral" + myCfg.version + R"rawliteral(</td></tr>
     <tr><td>Communicatie:</td><td>BaudRate:</td><td>)rawliteral" + String(myCfg.baud) + R"rawliteral(</td></tr>
     <tr><td></td><td>Data Bits:</td><td>)rawliteral" + myCfg.dataBits + R"rawliteral(</td></tr>
     <tr><td></td><td>Parity:</td><td>)rawliteral" + myCfg.parity + R"rawliteral(</td></tr>
@@ -1234,37 +1383,7 @@ htmlDeviceHeader = R"rawliteral(
 </div>
 </div>
 )rawliteral";
-
-  // UART Send
-  htmlUartSend = R"rawliteral(
-<div class='container'><div class='box'>
-  <h3>"📤 UART Command"</h3>
-  <!-- Toggle: UART Command -->
-  <input type="checkbox" id="uartToggle" class="custom-check">
-  <label for="uartToggle" class="knop-stijl">
-    <span class="status-icon"></span>
-    Toon UART opties
-  </label>
-  <div class="content"><p>Command:</p>
-  <form onsubmit="sendUartCommand(event); return false;">
-    <label><input type='text' name='t' id='command' placeholder='Typ bericht naar hardware...' maxlength="64"></label>
-    <input type='submit' class='btn' value='Verzenden'>
-  </form>
-  </div>
-</div>
-)rawliteral";
-
-  // Log
-  htmlLog = R"rawliteral(
-<div class='box'>
-  <h3>"📟 Seriële Monitor"</h3><br><button onclick="clearLog()">Clear Log</button>
-  <div id='logArea' class='box'>)rawliteral" + eventLog + R"rawliteral(</div>
-</div>
-</body></html>
-)rawliteral";
-
-
-    };
+};
 
 
 void readNavtexText() {
@@ -1339,7 +1458,7 @@ void handleRoot(AsyncWebServerRequest *request) {
   String htmlNavtexMessageListContainer; // Declare outside the if-else to ensure scope
   // Haal op een veilige manier htmlNavtexMessageListContainer op
   if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
-    htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><span id='msgList'>{}</span><br>{}<br>{}</div>", htmlNavtexMessageList, UI_RECEIVE_BUTTON, htmlFilterConfig).c_str();
+    htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><span id='msgList'>{}</span><br><div class='box'><button onclick='requestSynched(\"receive\", undefined)'>Refresh</button></div>", htmlNavtexMessageList).c_str();
     xSemaphoreGive(htmlNavtexMessageListMutex);
   } else {
     request->send(503, "text/plain", "Host busy, retry later.");
@@ -1347,9 +1466,9 @@ void handleRoot(AsyncWebServerRequest *request) {
   }
   createHtmlTemplates(); // Regenerate templates to update dynamic content like clock emoji
   if (safeModeActive) {
-    fmt::format_to(std::back_inserter(localOutput), "{}{}{}{}{}{}{}{}", htmlHeaderString, htmlCSS, htmlSafeModeHeader, htmlWifiConfig, htmlUartSend, htmlNavtexMessageListContainer, htmlLog, htmlJavascriptFunction);
+    fmt::format_to(std::back_inserter(localOutput), "{}{}{}{}{}{}{}{}{}", htmlHeaderString, htmlCSS, htmlSafeModeHeader, htmlWifiConfig, htmlUartSend, htmlNavtexMessageListContainer, htmlFilterConfig, htmlLog, htmlJavascriptFunction);
   } else {
-    fmt::format_to(std::back_inserter(localOutput), "{}{}{}{}{}{}{}{}", htmlHeaderString, htmlCSS, htmlSafeModeHeader, htmlDeviceHeader, htmlUartSend, htmlNavtexMessageListContainer, htmlLog, htmlJavascriptFunction);
+    fmt::format_to(std::back_inserter(localOutput), "{}{}{}{}{}{}{}{}{}", htmlHeaderString, htmlCSS, htmlSafeModeHeader, htmlDeviceHeader, htmlUartSend, htmlNavtexMessageListContainer, htmlFilterConfig, htmlLog, htmlJavascriptFunction);
   }
   request->send(200, "text/html; charset=UTF-8", localOutput.c_str());
 }
@@ -1444,7 +1563,7 @@ void setup() {
     signalHardwareChange = false; // Reset de hardware change indicator
   }
   
-  htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><br><span id='msgList'>Lege lijst</span><br>{}<br>{}</div>", UI_RECEIVE_BUTTON, htmlFilterConfig).c_str();
+  htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><br><span id='msgList'>Lege lijst</span><br><div class='box'><button onclick='requestSynched(\"receive\", undefined)'>Refresh</button></div>").c_str();
   createHtmlTemplates();
 
   // Hardware UART1 configuratie
@@ -1537,33 +1656,6 @@ void setup() {
     if (xQueueSend(uiCommandQueue, &cmd, 0) != pdPASS) {
       request->send(503, "text/plain", "Host busy, retry later.");
     }
-  });
-  server.on("/write", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if(request->hasParam("t", true)){ 
-      String msg = request->getParam("t", true)->value();
-      Serial1.println(msg); 
-      addToLog("<b>WEB-OUT:</b> " + msg);
-    }
-    request->redirect("/");
-  });
-  server.on("/filter", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if(request->hasParam("stationSelector_group", true)){ 
-      myCfg.stationCodeToFilter = request->getParam("stationSelector_group", true)->value().c_str(); // Update the station code filter in configuration
-      addToLog("<b>WEB-OUT:</b>Station filter set to" + String(myCfg.stationCodeToFilter));
-    }
-    if(request->hasParam("subjectIndicator_group", true)){ 
-      myCfg.subjectIndicatorToFilter = request->getParam("subjectIndicator_group", true)->value().c_str(); // Update the subject indicator filter in configuration  
-      addToLog("<b>WEB-OUT:</b>Subject filter set to" + String(myCfg.subjectIndicatorToFilter));
-    }
-    UiCommand cmd{};
-    cmd.type = UI_COMMAND_FILTER;
-    sprintf(cmd.payload, "%c|%c", myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
-    
-    if (xQueueSend(uiCommandQueue, &cmd, 0) != pdPASS) {
-      request->send(503, "text/plain", "Host busy, retry later.");
-      return;
-    }
-    request->redirect("/");
   });
   server.on("/receive", HTTP_GET, [](AsyncWebServerRequest *request) {
     UiCommand cmd{};
@@ -1709,7 +1801,7 @@ void loop() {
         if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
           createNavtexMessageDisplayList(htmlNavtexMessageList, myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
           // Push Message List to Websockets
-          sendWsTextBlock("msgList", htmlNavtexMessageList, loopCmd.requestId, loopCmd.clientId);
+          sendWsClientResponse("msgList", htmlNavtexMessageList, loopCmd.requestId, loopCmd.clientId);
           xSemaphoreGive(htmlNavtexMessageListMutex);
         } else {
           addToLog("<b>RECEIVE: Previous task pending, retry later.");
@@ -1718,27 +1810,44 @@ void loop() {
         break;
       }
       case UI_COMMAND_FILTER: {
-        recreateFilterDropdownHtml(UI_RECEIVE_BUTTON); // Update the dropdown HTML based on new filters
-        if (xSemaphoreTake(htmlFilterConfigMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            recreateHtmlFilterConfig(htmlFilterConfig);
-            xSemaphoreGive(htmlFilterConfigMutex);
-        }
-        delay(1);
-        if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-          createNavtexMessageDisplayList(htmlNavtexMessageList, myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
-          // Push Message list to Websockets
-          sendWsTextBlock("msgList", htmlNavtexMessageList, loopCmd.requestId, loopCmd.clientId);
-          xSemaphoreGive(htmlNavtexMessageListMutex);
+        // We are called from websocket: Update myCfg but check for new values first
+        char originalSettings[4]; // Expected length including null terminator
+        snprintf(originalSettings, sizeof(originalSettings), "%c|%c", myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
+        Serial.printf("Originele setting: %s\n", originalSettings);
+        if (strlen(loopCmd.payload) == 3) {
+          myCfg.stationCodeToFilter = loopCmd.payload[0];
+          myCfg.subjectIndicatorToFilter = loopCmd.payload[2];
+          sendWsClientMessage("filterFace", loopCmd.payload, loopCmd.clientId);
+          Serial.printf("Nieuwe settings: %s verzonden\n", loopCmd.payload);
+          // will have to update elementId: 'filterFace'
+          delay(1);
+          if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            createNavtexMessageDisplayList(htmlNavtexMessageList, myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
+            delay(1);
+            // Push Message list to Websockets
+            sendWsClientResponse("msgList", htmlNavtexMessageList, loopCmd.requestId, loopCmd.clientId);
+            xSemaphoreGive(htmlNavtexMessageListMutex);
+          } else {
+            sendWsClientResponse("msgList", "Pending update, retry later", loopCmd.requestId, loopCmd.clientId);
+            addToLog("<b>FILTER:</b> Previous task pending, retry later.");
+          }
         } else {
-          addToLog("<b>FILTER: Previous task pending, retry later.");
+          Serial.println("Oude filtersettings behouden");
         }
-
         break;
       }
-      case UI_COMMAND_WRITE:
+      case UI_COMMAND_GETTIME: {
+        // Implementation for getting time command
+        const std::string currentTimeMillisString = ([&]() { struct timeval tv{}; gettimeofday(&tv, nullptr); return std::to_string(static_cast<long long>(tv.tv_sec) * 1000LL + tv.tv_usec / 1000); })();
+        strlcpy(loopCmd.payload, currentTimeMillisString.c_str(), sizeof(loopCmd.payload));
+        sendWsClientResponse("gettime", loopCmd.payload, loopCmd.requestId, loopCmd.clientId);
+        break;
+      }
+      case UI_COMMAND_WRITE: {
         Serial1.println(loopCmd.payload);
         addToLog("<b>WEB-OUT:</b> " + String(loopCmd.payload));
         break;
+      }
       case UI_COMMAND_RESTART: {
         // Herstart logica kan hier worden toegevoegd als dat nodig is
         delay(10);
@@ -1761,7 +1870,8 @@ void loop() {
     timeWallClockCasted = now;
     // Cast wallClock but only if needed (each minute)
     globalWallClock = castWallClockTime(); // Update global variable with current time and clock emoji
-    sendWsMessage("clockFace", globalWallClock.c_str());
+    // clock will be updated from browser side, so no need to push it from here
+    //sendWsMessage("clockFace", globalWallClock.c_str());
   }
   // Dubbele functionaliteit op BOOT knop: korte druk voor herstart, lange druk voor safe mode toggle
   buttonState = digitalRead(BOOT_BUTTON_PIN);
