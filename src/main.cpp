@@ -88,6 +88,7 @@ struct UiCommand {
   uint32_t requestId;
   char payload[64];
   char window[24];
+  char status[24];
 };
 
 UiCommand loopCmd{};
@@ -352,7 +353,7 @@ String htmlLog PROGMEM = R"rawliteral(
 )rawliteral"; // Globale variabele om de Log HTML op te slaan
 String htmlJavascriptFunction PROGMEM = R"rawliteral(
 <script>
-<!-- clockFaces -->
+// clockFaces
 const clockFaces = [
   "\u{1F55B}", "\u{1F567}", // 12:00, 12:30
   "\u{1F550}", "\u{1F55C}", // 1:00, 1:30
@@ -400,68 +401,83 @@ function startLocalClock() {
   updateClock();
   clockRefreshInterval = window.setInterval(updateClock, 1000);
 }
+let socket; // Declare socket in a broader scope to allow reconnection
+let reconnectTimer = null;
 let nextRequestId = 1;
 const pendingRequests = new Map();
-const protocol = (location.protocol === 'https:') ? 'wss' : 'ws';
 const handlers = {logArea: addToLogHandler, clockFace: updateElementHandler, filterFace: updateElementHandler, msgList: updateElementHandler, measureHistory: measureHistoryHandler};
-const socket = new WebSocket(protocol + '://' + location.host + '/ws');
-socket.onopen = async () => {
-  console.log("WebSocket connected");
-  try {
-    const hostTimeMs = await sendSynchedRequest("gettime", "");
-    receiveHostTime(hostTimeMs); // Converts the payload to Number internally
-  } catch (err) {
-    console.error("Could not sync clock:", err);
-  }
-}
-socket.onmessage = (event) => {
-  let msg;
-  try {
-    msg = JSON.parse(event.data);
-  } catch (err) {
-    console.error("Invalid JSON:", event.data);
-    return;
-  }
-  console.log(JSON.stringify(msg, null, 2));
-  if (!msg.window || typeof msg.payload === "undefined") {
-    console.error("Invalid message format:", event.data);
-    return;
-  }
-
-  if (msg.requestId != undefined) {
-    // This line implicitely reads and assigns from map, equivalent to
-    // const { resolve } = pendingRequests.get(msg.requestId)
-    const pending = pendingRequests.get(msg.requestId);
-
-    if (!pending) {
-      console.warn("No pending request for response:", msg.requestId);
-      return;
-    }
-    pendingRequests.delete(msg.requestId);
-    if (msg.status && msg.status === "error") {
-      pending.reject(new Error(msg.payload));
-      return;
-    }
-    pending.resolve(msg.payload);
-    return;
-  }
-
-  // Unsolicited server update
-  const handler = handlers[msg.window];
-  if (!handler) {
-    console.error("No handler for window:", msg.window);
-    return;
-  }
-  handler(msg.payload, msg.window);
-}
-socket.onclose = (event) => {
-  console.log("WebSocket closed", event.code, event.reason);
-  setTimeout(connectWebSocket, 2000);
-};
 function connectWebSocket() {
-    socket = new WebSocket(`ws://${location.host}/ws`);
+  if (socket) {
+    try {
+      socket.close();
+    } catch (err) {}
+  }
+  const protocol = (location.protocol === 'https:') ? 'wss' : 'ws';
+  socket = new WebSocket(protocol + '://' + location.host + '/ws');
+  socket.onopen = async () => {
+    console.log("WebSocket connected");
+    try {
+      const hostTimeMs = await sendSynchedRequest("gettime", "");
+      receiveHostTime(hostTimeMs); // Converts the payload to Number internally
+    } catch (err) {
+      console.error("Could not sync clock:", err);
+    }
+  }
+  socket.onmessage = (event) => {
+    let msg;
+    try {
+      msg = JSON.parse(event.data);
+    } catch (err) {
+      console.error("Invalid JSON:", event.data);
+      return;
+    }
+    console.log(JSON.stringify(msg, null, 2));
+    if (!msg.window || typeof msg.payload === "undefined") {
+      console.error("Invalid message format:", event.data);
+      return;
+    }
+
+    if (msg.requestId != undefined) {
+      // This line implicitely reads and assigns from map, equivalent to
+      // const { resolve } = pendingRequests.get(msg.requestId)
+      const pending = pendingRequests.get(msg.requestId);
+
+      if (!pending) {
+        console.warn("No pending request for response:", msg.requestId);
+        return;
+      }
+      pendingRequests.delete(msg.requestId);
+      if (msg.status && msg.status === "error") {
+        pending.reject(new Error(msg.payload));
+        return;
+      }
+      pending.resolve(msg.payload);
+      return;
+    }
+    // Unsolicited server update
+    const handler = handlers[msg.window];
+    if (!handler) {
+      console.error("No handler for window:", msg.window);
+      return;
+    }
+    handler(msg.payload, msg.window);
+  }
+  socket.onerror = () => console.log('WebSocket error');
+  socket.onclose = (event) => {
+    console.log("WebSocket closed", event.code, event.reason);
+    for (const [id, pending] of pendingRequests) {
+      pending.reject(new Error("Connection lost"));
+    }
+    pendingRequests.clear();
+    if (!reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectWebSocket();
+      }, 2000);
+    }
+  }
 }
-socket.onerror = () => console.log('WebSocket error');
+// End of WebSocket connection setup
 function addToLogHandler(msg, window) {
   let element;
   element = document.getElementById(window);
@@ -517,6 +533,10 @@ async function requestSynched(command, payloadId) {
   let payload;
   if (payloadId !== undefined) {
     const input = document.getElementById(payloadId);
+    if (!input) {
+      console.error(`Element '${payloadId}' not found`);
+      return;
+    }
     payload = input.value.trim();
   } else { payload = ""; }
   try {
@@ -528,14 +548,12 @@ async function requestSynched(command, payloadId) {
 }
 function sendSynchedRequest(cmd, payload) {
   return new Promise((resolve, reject) => {
-    const requestId = nextRequestId++;
-    pendingRequests.set(requestId, { resolve, reject });
-
-    if (socket.readyState !== WebSocket.OPEN) {
-      pendingRequests.delete(requestId);
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
       reject(new Error("WebSocket is not connected"));
       return;
     }
+    const requestId = nextRequestId++;
+    pendingRequests.set(requestId, { resolve, reject });
     socket.send(JSON.stringify({
       command: cmd,
       requestId: requestId,
@@ -546,11 +564,11 @@ function sendSynchedRequest(cmd, payload) {
         pendingRequests.delete(requestId);
         reject(new Error("Command timed out"));
       }
-    }, 5000);
+    }, 18000);
   });
 }
 function sendUartCommand(event) {
-  if (socket.readyState !== WebSocket.OPEN) {
+  if (!socket || socket.readyState !== WebSocket.OPEN) {
     console.error("WebSocket is not connected");
     return;
   }
@@ -611,6 +629,7 @@ function measureHistoryHandler(values) {
       <text x="${width - pad.right}" y="${height - 8}" text-anchor="end">latest</text>
     </svg>`;
 }
+connectWebSocket();
 </script></div>
 )rawliteral"; // Globale variabele om de AJAX upload functie op te slaan
 std::string htmlFilterConfig;   // Globale variabele om het NAVTEX Config formulier op te slaan
@@ -696,17 +715,21 @@ void sendWsClientResponse(
       responseDoc["window"] = window;
       responseDoc["payload"] = text;
       responseDoc["requestId"] = requestId;
+      responseDoc["status"] = "ok";
 
       size_t required = measureJson(responseDoc);
       if (required >= MAX_WS_JSON) {
         Serial.printf("WS payload too large (%u bytes)\n",(unsigned)required);
-        return;
+        responseDoc["status"] = "error";
+        responseDoc["payload"] = "Payload too large";
       }
       String json;
       size_t written = serializeJson(responseDoc, json);
       if (written == 0) {
         Serial.println("WS serialization failed");
-        return;
+        responseDoc["status"] = "error";
+        responseDoc["payload"] = "Serialization failed";
+        serializeJson(responseDoc, json);
       }
       // In this context we definitely know who is sending so we might address him back
       client->text(json);
@@ -1229,6 +1252,7 @@ void onWsEvent(
                 break;
             }
             cmd.clientId = client;
+            cmd.status[0] = '\0'; // Initialiseer status als lege string
 
             cmd.requestId =
                 doc["requestId"] | uint32_t{0};
@@ -1346,8 +1370,8 @@ void createHtmlTemplates() {
 <div class='container'><div class='box'>
   <h3>📶 Netwerk Instellingen</h3>
   <form action='/savecfg' method='POST'>
-    <label>SSID:<input name='s' type='text' value=')rawliteral" + myCfg.ssid + R"rawliteral(' required></label>
-    <label>Password:<input name='p' type='password' value='/\/\' required></label>
+    <label>SSID:<input name='s' type='text' value=')rawliteral" + myCfg.ssid + R"rawliteral(' required autocomplete='SSID name'></label>
+    <label>Password:<input name='p' type='password' value='' placeholder='Leave blank to keep current' autocomplete='new-password'></label>
     <label>mDNS:<input name='m' type='text' value=')rawliteral" + myCfg.mdns + R"rawliteral(' required></label>
     <label>Baudrate:<input name='b' type='text' value=')rawliteral" + String(myCfg.baud) + R"rawliteral(' required></label>
     <p>Parity</p>)rawliteral" + parityRadioOptions.c_str() + R"rawliteral(
@@ -1355,7 +1379,7 @@ void createHtmlTemplates() {
     <p>Stop Bits</p>)rawliteral" + stopBitRadioOptions.c_str() + R"rawliteral(
     <div class='secDiv'>
     <input type='submit' class='btn' value='Opslaan & Herstarten' style='background:#28a745;'>
-    <div class='box'><button onclick='window.location=\"/\"'>Hoofdmenu</button></div>
+    <div class='box'><button type='button' onclick="window.location='/'">Hoofdmenu</button></div>
     </div>
   </form>
 </div>
@@ -1483,6 +1507,7 @@ void systemConfig() {
 
 // --- SETUP ---
 void setup() {
+  runOnce = true;
   textBlock.reserve(MAX_NAVTEX_BLOCK_SIZE);
   timeWallClockCasted = millis();
   globalWallClock.reserve(26); // Reserveer geheugen voor de wall clock string
@@ -1612,11 +1637,11 @@ void setup() {
     if (request->hasParam("s", true)) {
       myCfg.ssid = request->getParam("s", true)->value(); // Lees ssid van formulier
     }
-    String passFromForm = "/\\/\\"; // Default value to indicate unchanged password
+    String passFromForm = ""; // Default value to indicate unchanged password
     if (request->hasParam("p", true)) {
       passFromForm = request->getParam("p", true)->value(); // Lees password van formulier
     }
-    if(passFromForm == "/\\/\\") {
+    if (passFromForm.length() > 0) {
       // Als het wachtwoord veld ongewijzigd is (placeholder), behoud dan het oude wachtwoord
       Serial.println("Wachtwoord ongewijzigd, behoud huidig wachtwoord.");
     } else {
@@ -1625,7 +1650,7 @@ void setup() {
     if (request->hasParam("m", true)) {
       myCfg.mdns = request->getParam("m", true)->value(); // Lees mDNS van formulier
     }
-    String baudAsString = "/\\/\\"; // Default value to indicate unchanged baudrate
+    String baudAsString = ""; // Default value to indicate unchanged baudrate
     if (request->hasParam("b", true)) {
       baudAsString = request->getParam("b", true)->value(); // Lees baudrate van formulier
     }

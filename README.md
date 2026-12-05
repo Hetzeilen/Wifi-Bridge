@@ -4,12 +4,18 @@ A solution to bridge serial data to http web-pages.
 
 ## Features
 
-- [x] User configurable serial port (Baud rate, Data bits, Stop bits, Parity)
-- [x] User configurable Http host server (mDns name and password)
-- [x] Serial data accessible in Web Viewport
-- [x] Wired RTC clock with backup battery
-- [x] Button Press (Long press: Recovery Mode, Short press: Configuration)
-- [x] Automatic hardware change detection
+&check; User configurable serial port (Baud rate, Data bits, Stop bits, Parity)
+
+&check; User configurable Http host server (mDns name and password)
+
+&check; Serial data accessible in Web Viewport
+
+&check; Wired RTC clock with backup battery
+
+&check; Button Press (Long press: Recovery Mode, Short press: Configuration)
+
+&check; Automatic hardware change detection
+
 
 ## Future Expansion
 
@@ -59,6 +65,23 @@ A hardware mod has been applied to:
 The IDE (PlatformIO) has been configured for board make: esp32-c3-devkitm-1 with framework: arduino.
 
 The DS3231 Real Time Clock driver is adafruit/RTClib.
+
+## Code Implementation Sanity Check
+
+&check; single global socket
+
+&check; reconnect logic
+
+&check; request/response correlation with requestId
+
+&check; Promise resolution and rejection
+
+&check; timeout protection
+
+&check; unsolicited message handling
+
+&check; host time synchronization after connect
+
 
 ## Author
 
