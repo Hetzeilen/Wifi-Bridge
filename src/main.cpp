@@ -62,18 +62,14 @@ struct tm timeInfo;
 typedef uint8_t UInt8;
 
 // --- HARDWARE PIN DEFINITIES ---
-#define BOOT_BUTTON_PIN 10   // De fysieke BOOT knop op de C3 SuperMini
+#define BOOT_BUTTON_PIN 9   // De fysieke BOOT knop op de C3 SuperMini
 #define UART1_RX 6          // Standaard RX pin voor externe hardware
 #define UART1_TX 7          // Standaard TX pin voor externe hardware
-#define SDA 10               // I2C SDA pin voor RTC
+#define SDA 10              // I2C SDA pin voor RTC
 #define SCL 1               // I2C SCL pin voor RTC
 #define RTC_DS3231_ADDRESS 0x68 // I2C adres van de DS3231 RTC
 
 // --- Hulpstructuren voor HTML formatting
-// ISOTHER     0niets
-// ISRECEIVE   1Wijs aan dat we zullen parsen, na het zenden van $S naar de Navtex
-// ISNEWFILTER 2Wijs aan dat we een nieuwe filter hebben ontvangen, na het zenden van het /filter formulier
-// ISDORESTART 9Restart the ESP32-C3 after saving new configuration
 enum UiCommandType : uint8_t {
   UI_COMMAND_RECEIVE = 1,
   UI_COMMAND_WRITE = 2,
@@ -81,7 +77,7 @@ enum UiCommandType : uint8_t {
   UI_COMMAND_GETTIME = 4,
   UI_COMMAND_RESTART = 9
 };
-constexpr size_t MAX_WS_JSON = 4096;
+constexpr size_t MAX_WS_JSON = 10240;
 struct UiCommand {
   UiCommandType type;
   AsyncWebSocketClient *clientId;
@@ -167,22 +163,22 @@ std::vector<InputOption> parityOptions = {
 
 // Hier komen de Navtex Subject Indicator Characters
 std::vector<InputOption> subjectIndicators = {
-  {"opt1", "A", "Navigational Warnings", false},
-  {"opt2", "B", "Meteorological Warnings", false},
-  {"opt3", "C", "Ice Reports", false},
-  {"opt4", "D", "Search & Rescue Information, and pirate attack warnings", false},
-  {"opt5", "E", "Meteorological Forecasts", false},
-  {"opt6", "F", "Pilot service Messages", false},
-  {"opt7", "G", "DECCA Messages", false},
-  {"opt8", "H", "LORAN Messages", false},
-  {"opt9", "J", "SATNAV Messages", false},
-  {"opt10","K", "Other Electronic Navaid Messages", false},
-  {"opt11","L", "Navigational warnings additional to letter A", false},
-  {"opt12","V", "Special Services Allocated by NAVTEX Panel (V)", false},
-  {"opt13","W", "Special Services Allocated by NAVTEX Panel (W)", false},
-  {"opt14","X", "Special Services Allocated by NAVTEX Panel (X)", false},
-  {"opt15","Y", "Special Services Allocated by NAVTEX Panel (Y)", false},
-  {"opt16","Z", "No messages on hand.", false} 
+  {"opt1", "A", "[A] Navigational Warnings", false},
+  {"opt2", "B", "[B] Meteorological Warnings", false},
+  {"opt3", "C", "[C] Ice Reports", false},
+  {"opt4", "D", "[D] Search & Rescue Information, and pirate attack warnings", false},
+  {"opt5", "E", "[E] Meteorological Forecasts", false},
+  {"opt6", "F", "[F] Pilot service Messages", false},
+  {"opt7", "G", "[G] DECCA Messages", false},
+  {"opt8", "H", "[H] LORAN Messages", false},
+  {"opt9", "J", "[J] SATNAV Messages", false},
+  {"opt10","K", "[K] Other Electronic Navaid Messages", false},
+  {"opt11","L", "[L] Navigational warnings additional to letter A", false},
+  {"opt12","V", "[V] Special Services Allocated by NAVTEX Panel (V)", false},
+  {"opt13","W", "[W] Special Services Allocated by NAVTEX Panel (W)", false},
+  {"opt14","X", "[X] Special Services Allocated by NAVTEX Panel (X)", false},
+  {"opt15","Y", "[Y] Special Services Allocated by NAVTEX Panel (Y)", false},
+  {"opt16","Z", "[Z] No messages on hand.", false} 
 };
 // We definiëren een globale debug variabele om de navtex tekst slechts 1 keer te lezen
 bool runOnce = true;
@@ -272,7 +268,28 @@ input[type=text], input[type=password] {
   border: none;
   border-radius: 5px;
   cursor: pointer;
-  width: 100%;
+  width: 40%;
+}
+button:disabled {
+  cursor: not-allowed;
+}
+#msgList {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+#msgList.loading::before {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border: 2px solid #e0e0e0;
+  border-top-color: #007bff;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  pointer-events: none;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
 }
 .custom-check {
   display: none;
@@ -446,6 +463,9 @@ function connectWebSocket() {
         console.warn("No pending request for response:", msg.requestId);
         return;
       }
+      if (pending.timeoutId) {
+        clearTimeout(pending.timeoutId);
+      }
       pendingRequests.delete(msg.requestId);
       if (msg.status && msg.status === "error") {
         pending.reject(new Error(msg.payload));
@@ -527,7 +547,7 @@ async function requestFilterSynched(event) {
     console.error("Error waiting, ", err.message);
   }
 }            
-async function requestSynched(command, payloadId) {
+async function requestSynched(command, msgElementId, payloadId, button) {
   // When no payload is required then payloadId is passed as undefined
   // otherwise payload will be the element value
   let payload;
@@ -539,11 +559,28 @@ async function requestSynched(command, payloadId) {
     }
     payload = input.value.trim();
   } else { payload = ""; }
+  const msgField = msgElementId !== undefined
+    ? document.getElementById(msgElementId)
+    : null;
+  if (button) button.disabled = true;
+  if (msgField) msgField.classList.add("loading");
   try {
     // Wait here upon esp32 response
     const result = await sendSynchedRequest(command, payload);
+    if (msgElementId !== undefined) {
+      if (!msgField) {
+        console.error(`Element '${msgElementId} not found`);
+        return;
+      }
+      msgField.innerHTML = result;
+    }
   } catch (err) { // Pas de HTML aan bij een fout of timeout
     console.error("Error waiting, ", err.message);
+    console.error(err);
+    console.error(err.stack);
+  } finally {
+    if (msgField) msgField.classList.remove("loading");
+    if (button) button.disabled = false;
   }
 }
 function sendSynchedRequest(cmd, payload) {
@@ -553,18 +590,21 @@ function sendSynchedRequest(cmd, payload) {
       return;
     }
     const requestId = nextRequestId++;
-    pendingRequests.set(requestId, { resolve, reject });
+    console.log("CREATE REQIEST ", requestId);
+    const timeoutId = setTimeout(() => {
+      console.log("TIMEOUT CHECK ", requestId, " pending: ", pendingRequests.has(requestId));
+      if (pendingRequests.has(requestId)) {
+        console.log("TIMEOUT", requestId);
+        pendingRequests.delete(requestId);
+        reject(new Error("Command timed out"));
+      }
+    }, 300000);
+    pendingRequests.set(requestId, { resolve, reject, timeoutId });
     socket.send(JSON.stringify({
       command: cmd,
       requestId: requestId,
       payload: payload
     }));
-    setTimeout(() => {
-      if (pendingRequests.has(requestId)) {
-        pendingRequests.delete(requestId);
-        reject(new Error("Command timed out"));
-      }
-    }, 18000);
   });
 }
 function sendUartCommand(event) {
@@ -636,6 +676,36 @@ std::string htmlFilterConfig;   // Globale variabele om het NAVTEX Config formul
 std::string htmlNavtexMessageList; // Unnumbered list
 String htmlNavtexMessageListContainer; // Globale variabele om de NAVTEX Message List HTML op te slaan
 
+// --- HULPFUNCTIES VOOR LOGBOEK ---
+void pushLogToClients() {
+  logUpdatePending = ws.count() > 0;
+}
+
+void addToLog(String msg, bool includeTimestamp = true) {
+  if (xSemaphoreTake(eventLogMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    return;
+  }
+  std::string regel(126, ' '); // Reserveer geheugen voor logregel, voorkomt fragmentatie
+  struct tm now_ts;
+  if (includeTimestamp) {
+    getLocalTime(&now_ts);
+    // Formatteer de huidige tijd zodat de logger deze herkent
+    char buf[40];
+    strftime(buf, sizeof(buf), "%C%y%m%d %H%M%S", &now_ts);
+    regel = fmt::format("[{}] {}<br>", buf, msg.c_str());
+  } else {
+    regel = fmt::format("{}<br>", msg.c_str());
+  }
+  eventLog += regel.c_str();
+  int pos = 0, count = 0;
+  while ((pos = eventLog.indexOf("<br>", pos + 1)) != -1) count++;
+  if (count > maxLogLines) {
+    eventLog = eventLog.substring(eventLog.indexOf("<br>") + 4);
+  }
+  xSemaphoreGive(eventLogMutex);
+  pushLogToClients();
+}
+
 // Websocket Helper functions sending to all clients
 void sendWsMessage(
     const char* window,
@@ -664,6 +734,7 @@ void sendWsClientMessage(
     size_t required = measureJson(responseDoc);
     if (required >= MAX_WS_JSON) {
       Serial.printf("WS payload too large (%u bytes)\n",(unsigned)required);
+      addToLog("- SendWsClientMessage - WS payload too large");
       return;
     }
     String json;
@@ -720,6 +791,7 @@ void sendWsClientResponse(
       size_t required = measureJson(responseDoc);
       if (required >= MAX_WS_JSON) {
         Serial.printf("WS payload too large (%u bytes)\n",(unsigned)required);
+        addToLog("- SendWsClientResponse - WS payload too large");
         responseDoc["status"] = "error";
         responseDoc["payload"] = "Payload too large";
       }
@@ -797,20 +869,34 @@ std::string extractSubjectIndicator(const std::string& message) {
 // =========================
 
 void addNavtexMessage(NavtexMessage*& listHead, const std::string& msg, const std::string& messageKey) {
+  auto escapeHtml = [](const std::string& value) {
+    std::string escaped;
+    escaped.reserve(value.length());
+    for (char character : value) {
+      switch (character) {
+        case '&': escaped += "&amp;"; break;
+        case '<': escaped += "&lt;"; break;
+        case '>': escaped += "&gt;"; break;
+        case '"': escaped += "&quot;"; break;
+        case '\'': escaped += "&#39;"; break;
+        default: escaped += character; break;
+      }
+    }
+    return escaped;
+  };
   if (messageKey.length() == 4) { 
     if (!listHead) {
       // the first element receives listHead as next pointer, which is null pointer
-      listHead = new NavtexMessage(msg, messageKey);
+      listHead = new NavtexMessage(escapeHtml(msg), messageKey);
       messageIndex.emplace(messageKey, listHead);
       Serial.println("Start van linked list met eerste NAVTEX bericht");
-      Serial.printf("%s\n",msg.c_str());
     } else {
       if (findNavtexMessage(messageKey)) {
         Serial.printf("Duplicaat bericht gevonden, niet toegevoegd. Sleutel: %s\n", messageKey.c_str());
         return;
       } else {
         // we update listHead pointing to a new NavtexMessage which we create with next reference to the original head
-        NavtexMessage* newMsg = new NavtexMessage(msg, messageKey);
+        NavtexMessage* newMsg = new NavtexMessage(escapeHtml(msg), messageKey);
         newMsg->next = listHead;
         listHead = newMsg;
         messageIndex.emplace(messageKey, newMsg);
@@ -914,11 +1000,6 @@ void recreateHtmlFilterConfig(std::string& uiFilterConfig) {
   uiFilterConfig = thisFilterConfig.c_str();
 }
 
-// --- HULPFUNCTIES VOOR LOGBOEK ---
-void pushLogToClients() {
-  logUpdatePending = ws.count() > 0;
-}
-
 void serviceLogUpdates() {
   const unsigned long now = millis();
   if (logUpdatePending && now - lastLogPushMs >= LOG_PUSH_INTERVAL_MS) {
@@ -931,31 +1012,6 @@ void serviceLogUpdates() {
     lastLogPushMs = now;
     xSemaphoreGive(eventLogMutex);
   }
-}
-
-void addToLog(String msg, bool includeTimestamp = true) {
-  if (xSemaphoreTake(eventLogMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
-    return;
-  }
-  std::string regel(126, ' '); // Reserveer geheugen voor logregel, voorkomt fragmentatie
-  struct tm now_ts;
-  if (includeTimestamp) {
-    getLocalTime(&now_ts);
-    // Formatteer de huidige tijd zodat de logger deze herkent
-    char buf[40];
-    strftime(buf, sizeof(buf), "%C%y%m%d %H%M%S", &now_ts);
-    regel = fmt::format("[{}] {}<br>", buf, msg.c_str());
-  } else {
-    regel = fmt::format("{}<br>", msg.c_str());
-  }
-  eventLog += regel.c_str();
-  int pos = 0, count = 0;
-  while ((pos = eventLog.indexOf("<br>", pos + 1)) != -1) count++;
-  if (count > maxLogLines) {
-    eventLog = eventLog.substring(eventLog.indexOf("<br>") + 4);
-  }
-  xSemaphoreGive(eventLogMutex);
-  pushLogToClients();
 }
 
 void sendMeasure(String measure) {
@@ -1139,7 +1195,6 @@ std::string castWallClockTime() {
 
 // --- WEB INTERFACE HTML ---
 const String UI_SAFE_MODE_DESC = "Verbonden via Access Point (192.168.4.1)";
-const String UI_CONFIG_BUTTON = "<div class='box'><button onclick='window.location=\"/device\"'>Wijzig</button></div>";
 const String SAFE_MODE_BG_COLOR = "#fff0f0";
 const String NORMAL_BG_COLOR = "#f4f7f6";
 
@@ -1176,38 +1231,24 @@ bool readUntilSequence(HardwareSerial& serial,
 void createNavtexMessageDisplayList(std::string& messageList, const char stationCode, const char subjectIndicator) {
   std::string myCfgFilter = fmt::format("{0}{1}", stationCode, subjectIndicator).c_str();
   messageList.clear();
-  auto escapeHtml = [](const std::string& value) {
-    std::string escaped;
-    escaped.reserve(value.length());
-    for (char character : value) {
-      switch (character) {
-        case '&': escaped += "&amp;"; break;
-        case '<': escaped += "&lt;"; break;
-        case '>': escaped += "&gt;"; break;
-        case '"': escaped += "&quot;"; break;
-        case '\'': escaped += "&#39;"; break;
-        default: escaped += character; break;
-      }
-    }
-    return escaped;
-  };
-
   messageList = "<ul class='navtex-message-list'>";
   NavtexMessage* current = head;
-
-  while (current) {
-    std::string thisFilter = current->messageKey.substr(0, 2); // Extract station code from message key
-    char thisSubject = current->messageKey[1]; // Extract subject indicator from message key 
-    if (myCfgFilter.compare(thisFilter) == 0 || thisSubject == char('D')) {
-      messageList += "<li><article><h4>";
-      messageList += escapeHtml(current->messageKey);
-      messageList += "</h4><pre>";
-      messageList += escapeHtml(current->raw);
-      messageList += "</pre></article></li>";
-    };
-    current = current->next;
-    delay(5);
-  }
+  if (current) {
+    while (current) {
+      std::string thisFilter = current->messageKey.substr(0, 2); // Extract station code from message key
+      char thisSubject = current->messageKey[1]; // Extract subject indicator from message key 
+      if (myCfgFilter.compare(thisFilter) == 0 || thisSubject == char('D') || myCfgFilter.compare("**") == 0) {
+        messageList += "<li><article><h4>";
+        messageList += current->messageKey;
+        messageList += "</h4><pre>";
+        messageList += current->raw;
+        messageList += "</pre></article></li>";
+      };
+      current = current->next;
+    }
+  } else {
+    messageList += "<li><article><h4>Lege lijst</h4></article></li>";
+  };
   messageList += "</ul>";
 }
 
@@ -1403,14 +1444,14 @@ htmlDeviceHeader = R"rawliteral(
     <tr><td></td><td>Parity:</td><td>)rawliteral" + myCfg.parity + R"rawliteral(</td></tr>
     <tr><td></td><td>Stop Bits:</td><td>)rawliteral" + myCfg.stopBits + R"rawliteral(</td></tr>
     </tbody>
-  </table>)rawliteral" + UI_CONFIG_BUTTON + R"rawliteral(</p>
+  </table><div class='box'><button onclick='window.location=\"/device\"'>Wijzig</button></div></p>
 </div>
 </div>
 )rawliteral";
 };
 
 
-void readNavtexText() {
+void readNavtexText(std::string& thisTextBlock) {
   functionEnteredTime = millis();
   if (!Serial1.available()) {
     Serial.println("Engaging data ready");
@@ -1422,42 +1463,36 @@ void readNavtexText() {
       }
     }
   }
-  if (readUntilSequence(Serial1, textBlock, "end")) {
+  if (readUntilSequence(Serial1, thisTextBlock, "end")) {
   // NAVTEX messages always start with '>'
-    uint32_t  currentHash = fnv1aHash(textBlock);
+    uint32_t  currentHash = fnv1aHash(thisTextBlock);
     Serial.printf("We got the block of text. Size: %u\n", textBlock.length());
     if (currentHash != lastHash) { // we have a text block that is different from the last one
       size_t pos = 0;
       size_t start;
       size_t end;
-      size_t blockSize = textBlock.size(); // efficiënter zo om de lengte maar één keer te berekenen
+      size_t blockSize = thisTextBlock.size(); // efficiënter zo om de lengte maar één keer te berekenen
       singleMsg.clear();
       while (pos < blockSize) {
-        start = textBlock.find('>', pos);
+        start = thisTextBlock.find('>', pos);
         if (start == std::string::npos) break;   // no more starts
 
-        end = textBlock.find('<', start + 1);
+        end = thisTextBlock.find('<', start + 1);
         if (end == std::string::npos) break;     // no matching end
 
         // Keep everything between > and <, including the delimiters
-        std::string singleMsg = textBlock.substr(start, end - start + 1);
+        std::string singleMsg = thisTextBlock.substr(start, end - start + 1);
 
         std::string thisStation = extractStation(singleMsg);
         std::string thisSubject = extractSubjectIndicator(singleMsg);
         std::string thisKey = extractMessageKey(singleMsg);
         // De logica om de binnenkomende berichten te filteren op basis van station en subject indicator gebeurt elders
-        addToLog("Adding NAVTEX message: ", false);
         addNavtexMessage(head, singleMsg, thisKey);
         Serial.printf(
-          "Filtered out message from station: %s with subject: %s\n",
+          "Obtained message from station: %s with subject: %s\n",
           thisStation.c_str(),
           thisSubject.c_str()
         );
-        
-        addToLog("Filtered out message from station", false);
-        Serial.println("Msg:");
-        Serial.println(singleMsg.c_str());
-
         pos = end + 1;                      // continue after this block
         delay(1); // kleine vertraging om de ESP32 niet te overbelasten
       };
@@ -1465,7 +1500,7 @@ void readNavtexText() {
       Serial.println("Received NAVTEX block is identical to the last one, ignoring.");
     };
     lastHash = currentHash;
-    textBlock.clear();
+    thisTextBlock.clear();
     Serial.println("NAVTEX message received and processed.");
   }
   delay(10);
@@ -1482,7 +1517,7 @@ void handleRoot(AsyncWebServerRequest *request) {
   String htmlNavtexMessageListContainer; // Declare outside the if-else to ensure scope
   // Haal op een veilige manier htmlNavtexMessageListContainer op
   if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
-    htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><span id='msgList'>{}</span><br><div class='box'><button onclick='requestSynched(\"receive\", undefined)'>Refresh</button></div>", htmlNavtexMessageList).c_str();
+    htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><span id='msgList'>{}</span><br><div class='box'><button onclick='requestSynched(\"receive\", \"msgList\", undefined, this)'>Refresh</button></div>", htmlNavtexMessageList).c_str();
     xSemaphoreGive(htmlNavtexMessageListMutex);
   } else {
     request->send(503, "text/plain", "Host busy, retry later.");
@@ -1588,7 +1623,7 @@ void setup() {
     signalHardwareChange = false; // Reset de hardware change indicator
   }
   
-  htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><br><span id='msgList'>Lege lijst</span><br><div class='box'><button onclick='requestSynched(\"receive\", undefined)'>Refresh</button></div>").c_str();
+  htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><br><span id='msgList'>Lege lijst</span><br><div class='box'><button onclick='requestSynched(\"receive\", \"msgList\", undefined, this)'>Refresh</button></div>").c_str();
   createHtmlTemplates();
 
   // Hardware UART1 configuratie
@@ -1624,14 +1659,6 @@ void setup() {
   // Routes
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
     handleRoot(request);
-  });
-  server.on("/getlog", HTTP_GET, [](AsyncWebServerRequest *request) {
-    String logCopy;
-    if (xSemaphoreTake(eventLogMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-      logCopy = eventLog;
-      xSemaphoreGive(eventLogMutex);
-    }
-    request->send(200, "text/plain", logCopy);
   });
   server.on("/savecfg", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (request->hasParam("s", true)) {
@@ -1681,16 +1708,6 @@ void setup() {
     if (xQueueSend(uiCommandQueue, &cmd, 0) != pdPASS) {
       request->send(503, "text/plain", "Host busy, retry later.");
     }
-  });
-  server.on("/receive", HTTP_GET, [](AsyncWebServerRequest *request) {
-    UiCommand cmd{};
-    cmd.type = UI_COMMAND_RECEIVE;
-    sprintf(cmd.payload, "%c", '\0');
-    if (xQueueSend(uiCommandQueue, &cmd, 0) != pdPASS) {
-      request->send(503, "text/plain", "Host busy, retry later.");
-      return;
-    }
-    request->redirect("/");
   });
   server.on("/getclock", HTTP_GET, [](AsyncWebServerRequest *request) {
     std::string localOutput;
@@ -1814,24 +1831,25 @@ void loop() {
           Serial1.read(); // Clear any remaining data in the buffer to avoid overflow
           delay(5);
         }
-        // We have to clear the receive buffer
-        textBlock.clear();
-        // Next, we require the receive buffer with $S
-        Serial1.println("$S");
-        // Allow the device to respond
-        delay(50);
-        addToLog("<b>WEB-OUT: Fetching Navtex Messages</b>");
-        if (runOnce) { readNavtexText(); runOnce = false; }
-        delay(1);
         if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+          // We have to clear the receive buffer
+          textBlock.clear();
+          // Next, we require the receive buffer with $S
+          Serial1.println("$S");
+          sendWsMessage("msgList", "<ul><li><article<h4>Resultaten Onderweg...</h4></li></ul>");
+          // Allow the device to respond
+          delay(50);
+          addToLog("<b>WEB-OUT:</b> Fetching Navtex Messages");
+          readNavtexText(textBlock);
+          delay(1);
           createNavtexMessageDisplayList(htmlNavtexMessageList, myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
-          // Push Message List to Websockets
-          sendWsClientResponse("msgList", htmlNavtexMessageList, loopCmd.requestId, loopCmd.clientId);
           xSemaphoreGive(htmlNavtexMessageListMutex);
+          // Push Message List to Websockets
+          sendWsClientResponse("msgList", htmlNavtexMessageList.c_str(), loopCmd.requestId, loopCmd.clientId);
         } else {
+          sendWsClientResponse("msgList", "Vorige taak nog bezig, probeer later opnieuw.", loopCmd.requestId, loopCmd.clientId);
           addToLog("<b>RECEIVE: Previous task pending, retry later.");
         }
-
         break;
       }
       case UI_COMMAND_FILTER: {
@@ -1840,22 +1858,15 @@ void loop() {
         snprintf(originalSettings, sizeof(originalSettings), "%c|%c", myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
         Serial.printf("Originele setting: %s\n", originalSettings);
         if (strlen(loopCmd.payload) == 3) {
-          myCfg.stationCodeToFilter = loopCmd.payload[0];
-          myCfg.subjectIndicatorToFilter = loopCmd.payload[2];
+          std::string thisHtmlNavtexMessageList; // Each client will receive his filtered list
           sendWsClientMessage("filterFace", loopCmd.payload, loopCmd.clientId);
           Serial.printf("Nieuwe settings: %s verzonden\n", loopCmd.payload);
           // will have to update elementId: 'filterFace'
           delay(1);
-          if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-            createNavtexMessageDisplayList(htmlNavtexMessageList, myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
-            delay(1);
-            // Push Message list to Websockets
-            sendWsClientResponse("msgList", htmlNavtexMessageList, loopCmd.requestId, loopCmd.clientId);
-            xSemaphoreGive(htmlNavtexMessageListMutex);
-          } else {
-            sendWsClientResponse("msgList", "Pending update, retry later", loopCmd.requestId, loopCmd.clientId);
-            addToLog("<b>FILTER:</b> Previous task pending, retry later.");
-          }
+          createNavtexMessageDisplayList(thisHtmlNavtexMessageList, loopCmd.payload[0], loopCmd.payload[2]);
+          delay(1);
+          // Push Message list to client Websocket
+          sendWsClientResponse("msgList", thisHtmlNavtexMessageList, loopCmd.requestId, loopCmd.clientId);
         } else {
           Serial.println("Oude filtersettings behouden");
         }
