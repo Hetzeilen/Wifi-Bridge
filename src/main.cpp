@@ -22,8 +22,11 @@
 #include <ESPmDNS.h>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <vector>
 #include <string>
+#include <utility>
+#include <cstring>
 
 //#include <print>
 #include <fmt.h>
@@ -77,10 +80,10 @@ enum UiCommandType : uint8_t {
   UI_COMMAND_GETTIME = 4,
   UI_COMMAND_RESTART = 9
 };
-constexpr size_t MAX_WS_JSON = 10240;
+constexpr size_t MAX_WS_JSON = 16384;  // 16Kb
 struct UiCommand {
   UiCommandType type;
-  AsyncWebSocketClient *clientId;
+  uint32_t clientId;
   uint32_t requestId;
   char payload[64];
   char window[24];
@@ -88,7 +91,15 @@ struct UiCommand {
 };
 
 UiCommand loopCmd{};
+StaticJsonDocument<384> wsJsonDoc;
+StaticJsonDocument<MAX_WS_JSON> wsSendJsonDoc;
+char wsSendJsonBuffer[MAX_WS_JSON];
 // mutex semaforen om stringmanipulatie te beschermen
+// semafoor voor wsJsonDoc
+
+SemaphoreHandle_t wsJsonDocMutex = NULL;
+SemaphoreHandle_t wsSendJsonMutex = NULL;
+
 // semafoor voor htmlFilterConfig
 SemaphoreHandle_t htmlFilterConfigMutex = NULL;
 
@@ -221,7 +232,7 @@ String htmlHeaderString PROGMEM = "<!DOCTYPE html><html lang=nl><head><title>Nav
 String htmlCSS PROGMEM = R"rawliteral(
   <style>
 body {
-  font-family: sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Helvetica', 'Arial', sans-serif;
   background: #f4f7f6; 
   padding: 15px;
 }
@@ -338,6 +349,32 @@ button:disabled {
   display: block;
 }
 
+.tabular-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  border: 1px solid #ddd; /*outer border around whole list */
+  border-radius: 4px; /* Optional: slightly rounded corners */
+  overflow: hidden; /* Ensures row backgrounds respect rounded corners */
+}
+
+.tabular-list li {
+  padding: 10px 14px;
+  border-bottom: 1px solid #ddd; /* inner row separator */
+  background-color: #ffffff; /* default background */
+}
+
+.tabular-list li:last-child {
+  border-bottom: none; /* Remove border for the last item */
+}
+
+.tabular-list li:nth-child(even) {
+  background-color: #f8f9fa; /* alternate row background */
+}
+
+.tabular-list li:hover {
+  background-color: #f1f3f5 /* hover effect */
+}
 </style>
 </head><body>
   )rawliteral";  // Globale variabele om de CSS op te slaan
@@ -711,63 +748,97 @@ void sendWsMessage(
     const char* window,
     const char* payload)
 {
-  JsonDocument doc;
+  if (xSemaphoreTake(wsSendJsonMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+    Serial.println("WS send JSON mutex not available");
+    return;
+  }
+  wsSendJsonDoc.clear();
+  wsSendJsonDoc["window"] = window;
+  wsSendJsonDoc["payload"] = payload;
 
-  doc["window"] = window;
-  doc["payload"] = payload;
-
-  String json;
-  serializeJson(doc, json);
-  ws.textAll(json);
+  const size_t required = measureJson(wsSendJsonDoc);
+  if (wsSendJsonDoc.overflowed() || required >= sizeof(wsSendJsonBuffer)) {
+    xSemaphoreGive(wsSendJsonMutex);
+    Serial.println("WS broadcast JSON exceeds available capacity");
+    return;
+  }
+  const size_t written =
+      serializeJson(wsSendJsonDoc, wsSendJsonBuffer, sizeof(wsSendJsonBuffer));
+  if (written != required) {
+    xSemaphoreGive(wsSendJsonMutex);
+    Serial.println("WS broadcast serialization failed");
+    return;
+  }
+  ws.textAll(wsSendJsonBuffer, written);
+  xSemaphoreGive(wsSendJsonMutex);
+  Serial.printf("free heap=%u, largest=%u\n",
+            ESP.getFreeHeap(),
+            ESP.getMaxAllocHeap());
 }
 
 // Websocket Helper functions sending to original caller
 void sendWsClientMessage(
     const char* window,
     const char* payload,
-    AsyncWebSocketClient *client) {
-  if (client) {
-    JsonDocument responseDoc;
-    responseDoc["window"] = window;
-    responseDoc["payload"] = payload;
-
-    size_t required = measureJson(responseDoc);
-    if (required >= MAX_WS_JSON) {
-      Serial.printf("WS payload too large (%u bytes)\n",(unsigned)required);
-      addToLog("- SendWsClientMessage - WS payload too large");
-      return;
-    }
-    String json;
-    size_t written = serializeJson(responseDoc, json);
-    if (written == 0) {
-      Serial.println("WS serialization failed");
-      return;
-    }
-    client->text(json);
-  } else {
-    Serial.println("Client is gone.");
+    uint32_t recipient) {
+  AsyncWebSocketClient* client = ws.client(recipient);
+  if (client == nullptr ||
+      client->shouldBeDeleted() ||
+      client->status() != WS_CONNECTED ||
+      !client->canSend()) {
+    Serial.println("Client is gone or unavailable.");
+    return;
   }
+
+  StaticJsonDocument<384> responseDoc;
+  responseDoc["window"] = window;
+  responseDoc["payload"] = payload;
+
+  size_t required = measureJson(responseDoc);
+  if (required >= MAX_WS_JSON) {
+    Serial.printf("WS payload too large (%u bytes)\n",(unsigned)required);
+    addToLog("- SendWsClientMessage - WS payload too large");
+    return;
+  }
+  String json;
+  json.reserve(measureJson(responseDoc));
+  size_t written = serializeJson(responseDoc, json);
+  if (written == 0) {
+    Serial.println("WS serialization failed");
+    return;
+  }
+  client->text(json);
+  Serial.printf("free heap=%u, largest=%u\n",
+            ESP.getFreeHeap(),
+            ESP.getMaxAllocHeap());
 }
 // another sender for measurements; it will avoid converting arrays to strings
 void sendWsMeasureHistory(
     const float values[16])
 {
-    JsonDocument doc;
+  StaticJsonDocument<384> measureDoc;
 
-    doc["window"] = "measureHistory";
+  measureDoc["window"] = "measureHistory";
 
-    JsonArray arr =
-        doc["payload"].to<JsonArray>();
+  JsonArray arr =
+      measureDoc["payload"].to<JsonArray>();
 
-    for (int i = 0; i < 16; i++)
-    {
-        arr.add(values[i]);
-    }
+  for (int i = 0; i < 16; i++)
+  {
+      arr.add(values[i]);
+  }
 
-    String json;
-    serializeJson(doc, json);
-
-    ws.textAll(json);
+  String json;
+  json.reserve(measureJson(measureDoc));
+  size_t written = serializeJson(measureDoc, json);
+  if (written == 0) {
+    Serial.println("History data serialization failed");
+    return;
+  }
+  ws.textAll(json);
+  Serial.printf("free heap=%u, largest=%u\n",
+          ESP.getFreeHeap(),
+          ESP.getMaxAllocHeap());
 }
 
 // a dedicated sender for large blocks
@@ -775,39 +846,53 @@ void sendWsClientResponse(
     const char* window,
     const std::string& text,
     const uint32_t requestId,
-    AsyncWebSocketClient *client)
+    uint32_t recipient)
 {
-    Serial.printf("free heap=%u, largest=%u\n",
-                ESP.getFreeHeap(),
-                ESP.getMaxAllocHeap());
-    if (client) {
-      JsonDocument responseDoc;
+  AsyncWebSocketClient* client = ws.client(recipient);
+  if (client == nullptr ||
+    client->shouldBeDeleted() ||
+    client->status() != WS_CONNECTED ||
+    !client->canSend()) {
+    Serial.println("WebSocket client is no longer available");
+    return;
+  }
+  if (xSemaphoreTake(wsSendJsonMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+    Serial.println("WS send JSON mutex not available");
+    return;
+  }
+  wsSendJsonDoc.clear();
+  wsSendJsonDoc["window"] = window;
+  wsSendJsonDoc["payload"] = text.c_str();
+  wsSendJsonDoc["requestId"] = requestId;
+  wsSendJsonDoc["status"] = "ok";
 
-      responseDoc["window"] = window;
-      responseDoc["payload"] = text;
-      responseDoc["requestId"] = requestId;
-      responseDoc["status"] = "ok";
-
-      size_t required = measureJson(responseDoc);
-      if (required >= MAX_WS_JSON) {
-        Serial.printf("WS payload too large (%u bytes)\n",(unsigned)required);
-        addToLog("- SendWsClientResponse - WS payload too large");
-        responseDoc["status"] = "error";
-        responseDoc["payload"] = "Payload too large";
-      }
-      String json;
-      size_t written = serializeJson(responseDoc, json);
-      if (written == 0) {
-        Serial.println("WS serialization failed");
-        responseDoc["status"] = "error";
-        responseDoc["payload"] = "Serialization failed";
-        serializeJson(responseDoc, json);
-      }
-      // In this context we definitely know who is sending so we might address him back
-      client->text(json);
-    } else {
-      Serial.println("Client is gone.");
-    }
+  const size_t required = measureJson(wsSendJsonDoc);
+  const bool payloadTooLarge =
+      wsSendJsonDoc.overflowed() || required >= sizeof(wsSendJsonBuffer);
+  if (payloadTooLarge) {
+    wsSendJsonDoc.clear();
+    wsSendJsonDoc["window"] = window;
+    wsSendJsonDoc["requestId"] = requestId;
+    wsSendJsonDoc["status"] = "error";
+    wsSendJsonDoc["payload"] = "Payload too large";
+  }
+  const size_t outputSize = measureJson(wsSendJsonDoc);
+  const size_t written =
+      serializeJson(wsSendJsonDoc, wsSendJsonBuffer, sizeof(wsSendJsonBuffer));
+  if (written != outputSize) {
+    xSemaphoreGive(wsSendJsonMutex);
+    Serial.println("WS response serialization failed");
+    return;
+  }
+  client->text(wsSendJsonBuffer, written);
+  xSemaphoreGive(wsSendJsonMutex);
+  if (payloadTooLarge) {
+    Serial.printf("WS payload too large (%u bytes)\n", (unsigned)required);
+    addToLog("- SendWsClientResponse - WS payload too large");
+  }
+  Serial.printf("free heap=%u, largest=%u\n",
+            ESP.getFreeHeap(),
+            ESP.getMaxAllocHeap());
 }
 
 
@@ -1212,26 +1297,31 @@ bool readUntilSequence(HardwareSerial& serial,
   functionEnteredTime = millis();
   while (serial.available()) {
     in = serial.readStringUntil('\n');
-    if (in.endsWith(stop.c_str()) && in.length() == 3) {
+    const size_t lineLength = in.length();
+    const bool hasCR = lineLength > 0 && in[lineLength - 1] == '\r';
+    const size_t compareLength = lineLength - (hasCR ? 1 : 0);
+
+    bool isStop = compareLength == stop.length();
+    for (size_t i = 0; isStop && i < compareLength; ++i) {
+      isStop = in[i] == stop[i];
+    }
+
+    if (isStop) {
       flagStopWordIsFound = true;
-    };
-    result += in.c_str();
+      break;
+    }
+
+    result += in.c_str();  // original line remains unchanged
     delay(30);
-    //if (result.length() > MAX_NAVTEX_BLOCK_SIZE) {
-    //  addToLog("NAVTEX block exceeded maximum size.", false);
-    //  result.clear();
-    //  return false;
-    //}
   }
-  //return flagStopWordIsFound;
-  return true;
+  return flagStopWordIsFound;
 };
 
 // Build HTML for the filtered NAVTEX messages.
 void createNavtexMessageDisplayList(std::string& messageList, const char stationCode, const char subjectIndicator) {
   std::string myCfgFilter = fmt::format("{0}{1}", stationCode, subjectIndicator).c_str();
   messageList.clear();
-  messageList = "<ul class='navtex-message-list'>";
+  messageList = "<ul class='tabular-list'>";
   NavtexMessage* current = head;
   if (current) {
     while (current) {
@@ -1279,30 +1369,55 @@ void onWsEvent(
         }
         case WS_EVT_DATA:
         {
-            JsonDocument doc;
+            // len is already available as site_t len through WebSocket callback
+            if (len > 384) {
+              Serial.println("WS message too large");
+              addToLog("WS message too large");
+              break;
+            }
+
+            if (xSemaphoreTake(wsJsonDocMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+              Serial.println("WS JSON mutex not available");
+              addToLog("WS JSON mutex not available");
+              break;
+            }
             UiCommand cmd{};
+            wsJsonDoc.clear();
             DeserializationError err =
-                deserializeJson(doc, data, len);
-            if (err)
+                deserializeJson(wsJsonDoc, data, len);
+            if (err == DeserializationError::NoMemory)
+            {
+                Serial.printf(
+                    "WS JSON document capacity too small %u: %s\n",
+                    client->id(),
+                    err.c_str());
+                addToLog("WS JSON error: No memory");
+                xSemaphoreGive(wsJsonDocMutex);
+                break;
+            } else if (err)
             {
                 Serial.printf(
                     "WS JSON error from %u: %s\n",
                     client->id(),
                     err.c_str());
-
+                addToLog("WS JSON error: " + String(err.c_str()));
+                xSemaphoreGive(wsJsonDocMutex);
                 break;
             }
-            cmd.clientId = client;
+            cmd.clientId = client->id();
             cmd.status[0] = '\0'; // Initialiseer status als lege string
 
-            cmd.requestId =
-                doc["requestId"] | uint32_t{0};
-
+            if (!wsJsonDoc.containsKey("requestId") || !wsJsonDoc["requestId"].is<uint32_t>()){
+              cmd.requestId = uint32_t{0};
+            } else {
+              cmd.requestId =
+                  wsJsonDoc["requestId"].as<uint32_t>();
+            }
             const char *command =
-                doc["command"] | "";
+                wsJsonDoc["command"] | "";
 
             const char *window =
-                doc["window"] | "";
+                wsJsonDoc["window"] | "";
             strlcpy(
                 cmd.window,
                 window,
@@ -1317,7 +1432,7 @@ void onWsEvent(
             {
                 cmd.type = UI_COMMAND_WRITE;
                 const char *payload =
-                    doc["payload"] | "";
+                    wsJsonDoc["payload"] | "";
                 strlcpy(
                     cmd.payload,
                     payload,
@@ -1332,7 +1447,7 @@ void onWsEvent(
             {
                 cmd.type = UI_COMMAND_WRITE;
                 const char *payload =
-                    doc["payload"] | "";
+                    wsJsonDoc["payload"] | "";
                 strlcpy(
                     cmd.payload,
                     payload,
@@ -1342,10 +1457,11 @@ void onWsEvent(
             {
                 cmd.type = UI_COMMAND_FILTER;
                 const char *payload =
-                    doc["payload"] | "";
+                    wsJsonDoc["payload"] | "";
                 if (strlen(payload) == 0) {
                   addToLog("Filter request does not have valid payload", false);
-                  return;
+                  xSemaphoreGive(wsJsonDocMutex);
+                  break;
                 } else {
                 // expected:  %c|%c  to indicate stationCodeToFilter | subjectIndicatorToFilter. Example: T|A
                 strlcpy(
@@ -1361,8 +1477,11 @@ void onWsEvent(
                     client->id(),
                     command);
 
+                xSemaphoreGive(wsJsonDocMutex);
                 break;
-            }
+            }  // end of command parsing
+            // we release the wsJsonDoc Mutex
+            xSemaphoreGive(wsJsonDocMutex);
             if (xQueueSend(uiCommandQueue, &cmd, 0) != pdPASS)
             {
                 Serial.println(
@@ -1371,7 +1490,7 @@ void onWsEvent(
                     cmd.window,
                     "Command queue full, command dropped",
                     cmd.requestId,
-                    client);
+                    cmd.clientId);
             }
             break;
         }
@@ -1451,7 +1570,8 @@ htmlDeviceHeader = R"rawliteral(
 };
 
 
-void readNavtexText(std::string& thisTextBlock) {
+bool readNavtexText(std::string& thisTextBlock) {
+  bool freshData = false;
   functionEnteredTime = millis();
   if (!Serial1.available()) {
     Serial.println("Engaging data ready");
@@ -1459,6 +1579,7 @@ void readNavtexText(std::string& thisTextBlock) {
       delay(10);
       if (millis() - functionEnteredTime > 10000) { // 10 seconds timeout
         Serial.println("Timeout waiting for data on Serial1.");
+        addToLog("<b>RECEIVE:</b>Timeout waiting for Navtex data.");
         break;
       }
     }
@@ -1496,8 +1617,10 @@ void readNavtexText(std::string& thisTextBlock) {
         pos = end + 1;                      // continue after this block
         delay(1); // kleine vertraging om de ESP32 niet te overbelasten
       };
+      freshData = true;
     } else {
       Serial.println("Received NAVTEX block is identical to the last one, ignoring.");
+      addToLog("<b>RECEIVE:</b>Navtex messages are unchanged.");
     };
     lastHash = currentHash;
     thisTextBlock.clear();
@@ -1509,14 +1632,39 @@ void readNavtexText(std::string& thisTextBlock) {
     Serial1.read(); // Clear any remaining data in the buffer to avoid overflow
     delay(5);
   }
+  return freshData; /* Indicate we have to rebuild htmlNavtexMessageList */
+}
+
+void sendHtmlResponse(AsyncWebServerRequest *request, std::string body) {
+  const std::shared_ptr<std::string> responseBody =
+      std::make_shared<std::string>(std::move(body));
+  const size_t contentLength = responseBody->size();
+  AsyncWebServerResponse *response = request->beginResponse(
+      "text/html; charset=UTF-8",
+      contentLength,
+      [responseBody](uint8_t *buffer, size_t maxLength, size_t index) {
+        if (index >= responseBody->size()) {
+          return size_t{0};
+        }
+        size_t bytesToCopy = responseBody->size() - index;
+        if (bytesToCopy > maxLength) {
+          bytesToCopy = maxLength;
+        }
+        memcpy(buffer, responseBody->data() + index, bytesToCopy);
+        return bytesToCopy;
+      });
+  if (response == nullptr) {
+    Serial.println("Failed to create HTML response");
+    request->send(500, "text/plain", "Unable to create HTML response.");
+    return;
+  }
+  request->send(response);
 }
 
 void handleRoot(AsyncWebServerRequest *request) {
-  std::string localOutput;
-  localOutput.reserve(16384);
   String htmlNavtexMessageListContainer; // Declare outside the if-else to ensure scope
   // Haal op een veilige manier htmlNavtexMessageListContainer op
-  if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(10000)) == pdTRUE) {
+  if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     htmlNavtexMessageListContainer = fmt::format("<div class='box'><h3>Ontvangen NAVTEX Berichten</h3><span id='msgList'>{}</span><br><div class='box'><button onclick='requestSynched(\"receive\", \"msgList\", undefined, this)'>Refresh</button></div>", htmlNavtexMessageList).c_str();
     xSemaphoreGive(htmlNavtexMessageListMutex);
   } else {
@@ -1524,12 +1672,35 @@ void handleRoot(AsyncWebServerRequest *request) {
     return;
   }
   createHtmlTemplates(); // Regenerate templates to update dynamic content like clock emoji
-  if (safeModeActive) {
-    fmt::format_to(std::back_inserter(localOutput), "{}{}{}{}{}{}{}{}{}", htmlHeaderString, htmlCSS, htmlSafeModeHeader, htmlWifiConfig, htmlUartSend, htmlNavtexMessageListContainer, htmlFilterConfig, htmlLog, htmlJavascriptFunction);
-  } else {
-    fmt::format_to(std::back_inserter(localOutput), "{}{}{}{}{}{}{}{}{}", htmlHeaderString, htmlCSS, htmlSafeModeHeader, htmlDeviceHeader, htmlUartSend, htmlNavtexMessageListContainer, htmlFilterConfig, htmlLog, htmlJavascriptFunction);
-  }
-  request->send(200, "text/html; charset=UTF-8", localOutput.c_str());
+  const String& pageSpecificHtml =
+      safeModeActive ? htmlWifiConfig : htmlDeviceHeader;
+  const size_t outputSize =
+      htmlHeaderString.length() +
+      htmlCSS.length() +
+      htmlSafeModeHeader.length() +
+      pageSpecificHtml.length() +
+      htmlUartSend.length() +
+      htmlNavtexMessageListContainer.length() +
+      htmlFilterConfig.length() +
+      htmlLog.length() +
+      htmlJavascriptFunction.length();
+
+  std::string localOutput;
+  localOutput.reserve(outputSize);
+  const auto appendString = [&localOutput](const String& part) {
+    localOutput.append(part.c_str(), part.length());
+  };
+  appendString(htmlHeaderString);
+  appendString(htmlCSS);
+  appendString(htmlSafeModeHeader);
+  appendString(pageSpecificHtml);
+  appendString(htmlUartSend);
+  appendString(htmlNavtexMessageListContainer);
+  localOutput.append(htmlFilterConfig);
+  appendString(htmlLog);
+  appendString(htmlJavascriptFunction);
+
+  sendHtmlResponse(request, std::move(localOutput));
 }
 
 // Herstart
@@ -1542,11 +1713,14 @@ void systemConfig() {
 
 // --- SETUP ---
 void setup() {
+  lastHash = 0; /* Explicitely set lastHash to start value */
   runOnce = true;
   textBlock.reserve(MAX_NAVTEX_BLOCK_SIZE);
   timeWallClockCasted = millis();
   globalWallClock.reserve(26); // Reserveer geheugen voor de wall clock string
   globalWallClock = castWallClockTime(); // Verstekwaarde voor de clock face
+  wsJsonDocMutex = xSemaphoreCreateMutex();
+  wsSendJsonMutex = xSemaphoreCreateMutex();
   htmlFilterConfigMutex = xSemaphoreCreateMutex();
   htmlNavtexMessageListMutex = xSemaphoreCreateMutex();
   eventLogMutex = xSemaphoreCreateMutex();
@@ -1565,7 +1739,7 @@ void setup() {
     return;
   }
 
-  if (htmlFilterConfigMutex == NULL || htmlNavtexMessageListMutex == NULL || eventLogMutex == NULL || uiCommandQueue == NULL) {
+  if (htmlFilterConfigMutex == NULL || htmlNavtexMessageListMutex == NULL || eventLogMutex == NULL || uiCommandQueue == NULL || wsJsonDocMutex == NULL || wsSendJsonMutex == NULL) {
     Serial.println("Failed to create synchronization objects");
     while (1) {
       delay(1000); // Stop execution if mutex creation fails
@@ -1750,7 +1924,7 @@ void setup() {
     </div><div class='box'><button onclick="window.location='/'">Hoofdmenu</button></div>)rawliteral";
     
     fmt::format_to(std::back_inserter(localOutput), "{}{}{}{}{}{}{}", htmlHeaderString, htmlCSS, htmlSafeModeHeader, htmlGetTimeDateForm, htmlUartSend, htmlLog, htmlJavascriptFunction);
-    request->send(200, "text/html; charset=UTF-8", localOutput.c_str());
+    sendHtmlResponse(request, std::move(localOutput));
   });
   server.on("/setclock", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (request->hasParam("dt", true)) {
@@ -1799,7 +1973,7 @@ void setup() {
     std::string localOutput;
     localOutput.reserve(8192);
     fmt::format_to(std::back_inserter(localOutput), "{}{}{}{}{}{}{}", htmlHeaderString, htmlCSS, htmlSafeModeHeader, htmlWifiConfig, htmlUartSend, htmlLog, htmlJavascriptFunction);
-    request->send(200, "text/html; charset=UTF-8", localOutput.c_str());
+    sendHtmlResponse(request, std::move(localOutput));
   });
 
   server.onNotFound([](AsyncWebServerRequest *request){
@@ -1831,24 +2005,28 @@ void loop() {
           Serial1.read(); // Clear any remaining data in the buffer to avoid overflow
           delay(5);
         }
-        if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
           // We have to clear the receive buffer
           textBlock.clear();
           // Next, we require the receive buffer with $S
           Serial1.println("$S");
-          sendWsMessage("msgList", "<ul><li><article<h4>Resultaten Onderweg...</h4></li></ul>");
+          sendWsClientMessage("msgList", "<ul class='tabular-list'><li><article><h4>Resultaten Onderweg...</h4></li></ul>", loopCmd.clientId);
           // Allow the device to respond
           delay(50);
           addToLog("<b>WEB-OUT:</b> Fetching Navtex Messages");
-          readNavtexText(textBlock);
+          bool rewriteHtmlNavtexMessageList = readNavtexText(textBlock);
           delay(1);
-          createNavtexMessageDisplayList(htmlNavtexMessageList, myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
-          xSemaphoreGive(htmlNavtexMessageListMutex);
+          if (rewriteHtmlNavtexMessageList) {
+            addToLog("<b>RECEIVE:</b>Refresh Navtex message list.");
+            createNavtexMessageDisplayList(htmlNavtexMessageList, myCfg.stationCodeToFilter[0], myCfg.subjectIndicatorToFilter[0]);
+          }
           // Push Message List to Websockets
           sendWsClientResponse("msgList", htmlNavtexMessageList.c_str(), loopCmd.requestId, loopCmd.clientId);
+          xSemaphoreGive(htmlNavtexMessageListMutex);
+
         } else {
           sendWsClientResponse("msgList", "Vorige taak nog bezig, probeer later opnieuw.", loopCmd.requestId, loopCmd.clientId);
-          addToLog("<b>RECEIVE: Previous task pending, retry later.");
+          addToLog("<b>RECEIVE:</b> Previous task pending, retry later.");
         }
         break;
       }
@@ -1899,7 +2077,7 @@ void loop() {
       addToLog("<b>UART:</b> " + serial1In);
     }
   }
-  delay(1);
+  delay(10);
   const unsigned long now = millis();
   // Check if we need to update the clock face
   if (now - timeWallClockCasted >= CLOCK_PUSH_INTERVAL_MS) {
