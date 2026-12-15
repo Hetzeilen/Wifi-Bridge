@@ -391,13 +391,13 @@ String htmlUartSend PROGMEM = R"rawliteral(
     Toon UART opties
   </label>
   <div class="content"><p>Command:</p>
-  <form onsubmit="sendUartCommand(event); return false;">
-    <label><input type='text' name='t' id='command' placeholder='Typ bericht naar hardware...' maxlength="64"></label>
-    <input type='submit' class='btn' value='Verzenden'>
-  </form>
+    <label><input type='text' name='commandText' id='command' placeholder='Typ bericht naar hardware...' maxlength="64"></label>
+    <button onclick='requestSynched("write", "writeResult", "command", this)'>Verzenden</button>
+    <div id='Antwoord' class='box'>Antwoord: <span id='writeResult'>{}</span><br></div>
   </div>
 </div>
 )rawliteral"; // Globale variabele om de UART Send HTML op te slaan
+
 String htmlLog PROGMEM = R"rawliteral(
 <div class='box'>
   <h3>📟 Seriële Monitor</h3><br><button onclick="clearLog()">Clear Log</button>
@@ -459,7 +459,7 @@ let socket; // Declare socket in a broader scope to allow reconnection
 let reconnectTimer = null;
 let nextRequestId = 1;
 const pendingRequests = new Map();
-const handlers = {logArea: addToLogHandler, clockFace: updateElementHandler, filterFace: updateElementHandler, msgList: updateElementHandler, measureHistory: measureHistoryHandler};
+const handlers = {logArea: addToLogHandler, clockFace: updateElementHandler, filterFace: updateElementHandler, msgList: updateElementHandler, writeResult: updateElementHandler, measureHistory: measureHistoryHandler};
 function connectWebSocket() {
   if (socket) {
     try {
@@ -548,7 +548,8 @@ function updateElementHandler(thismsg, kind) {
   const elementId = {
     clockFace: 'clockFace',
     filterFace: 'filterFace',
-    msgList: 'msgList'
+    msgList: 'msgList',
+    writeResult: 'writeResult'
   }[kind];
 
   if (!elementId) return;
@@ -627,7 +628,7 @@ function sendSynchedRequest(cmd, payload) {
       return;
     }
     const requestId = nextRequestId++;
-    console.log("CREATE REQIEST ", requestId);
+    console.log("CREATE REQUEST ", requestId);
     const timeoutId = setTimeout(() => {
       console.log("TIMEOUT CHECK ", requestId, " pending: ", pendingRequests.has(requestId));
       if (pendingRequests.has(requestId)) {
@@ -713,13 +714,31 @@ std::string htmlFilterConfig;   // Globale variabele om het NAVTEX Config formul
 std::string htmlNavtexMessageList; // Unnumbered list
 String htmlNavtexMessageListContainer; // Globale variabele om de NAVTEX Message List HTML op te slaan
 
+
+// Hulpfunctie voor html generatie
+auto escapeThisHtml = [](const std::string& value) {
+  std::string escaped;
+  escaped.reserve(value.length());
+  for (char character : value) {
+    switch (character) {
+      case '&': escaped += "&amp;"; break;
+      case '<': escaped += "&lt;"; break;
+      case '>': escaped += "&gt;"; break;
+      case '"': escaped += "&quot;"; break;
+      case '\'': escaped += "&#39;"; break;
+      default: escaped += character; break;
+    }
+  }
+  return escaped;
+};
+
 // --- HULPFUNCTIES VOOR LOGBOEK ---
 void pushLogToClients() {
   logUpdatePending = ws.count() > 0;
 }
 
 void addToLog(String msg, bool includeTimestamp = true) {
-  if (xSemaphoreTake(eventLogMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+  if (xSemaphoreTake(eventLogMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
     return;
   }
   std::string regel(126, ' '); // Reserveer geheugen voor logregel, voorkomt fragmentatie
@@ -1088,7 +1107,7 @@ void recreateHtmlFilterConfig(std::string& uiFilterConfig) {
 void serviceLogUpdates() {
   const unsigned long now = millis();
   if (logUpdatePending && now - lastLogPushMs >= LOG_PUSH_INTERVAL_MS) {
-    if (xSemaphoreTake(eventLogMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    if (xSemaphoreTake(eventLogMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
       return;
     }
     // --- Here, the windowName 'logArea' is also the DOM with id 'logArea'
@@ -1285,36 +1304,15 @@ const String NORMAL_BG_COLOR = "#f4f7f6";
 
 // Lees lettertekens totdat einde bereikt is
 bool readUntilSequence(HardwareSerial& serial,
-                       std::string& result,
-                       const std::string stop)
+                       std::string& result)
 {
-  //const std::string stop = delimiter; // e.g. "end"
-  bool flagStopWordIsFound = false;
-  bool breakFromWaiting = false;
-  unsigned long functionEnteredTime = millis();
-
   String in = "";
-  functionEnteredTime = millis();
   while (serial.available()) {
     in = serial.readStringUntil('\n');
-    const size_t lineLength = in.length();
-    const bool hasCR = lineLength > 0 && in[lineLength - 1] == '\r';
-    const size_t compareLength = lineLength - (hasCR ? 1 : 0);
-
-    bool isStop = compareLength == stop.length();
-    for (size_t i = 0; isStop && i < compareLength; ++i) {
-      isStop = in[i] == stop[i];
-    }
-
-    if (isStop) {
-      flagStopWordIsFound = true;
-      break;
-    }
-
     result += in.c_str();  // original line remains unchanged
-    delay(30);
+    delay(5);
   }
-  return flagStopWordIsFound;
+  return true;
 };
 
 // Build HTML for the filtered NAVTEX messages.
@@ -1427,16 +1425,6 @@ void onWsEvent(
             {
                 cmd.type = UI_COMMAND_RECEIVE;
                 cmd.payload[0] = '\0';
-            }
-            else if (strcmp(command, "write") == 0)
-            {
-                cmd.type = UI_COMMAND_WRITE;
-                const char *payload =
-                    wsJsonDoc["payload"] | "";
-                strlcpy(
-                    cmd.payload,
-                    payload,
-                    sizeof(cmd.payload));
             }
             else if (strcmp(command, "gettime") == 0)
             {
@@ -1572,19 +1560,9 @@ htmlDeviceHeader = R"rawliteral(
 
 bool readNavtexText(std::string& thisTextBlock) {
   bool freshData = false;
-  functionEnteredTime = millis();
-  if (!Serial1.available()) {
-    Serial.println("Engaging data ready");
-    while (!Serial1.available()) {
-      delay(10);
-      if (millis() - functionEnteredTime > 10000) { // 10 seconds timeout
-        Serial.println("Timeout waiting for data on Serial1.");
-        addToLog("<b>RECEIVE:</b>Timeout waiting for Navtex data.");
-        break;
-      }
-    }
-  }
-  if (readUntilSequence(Serial1, thisTextBlock, "end")) {
+  Serial1.println("$S");
+  delay(10);
+  if (readUntilSequence(Serial1, thisTextBlock)) {
   // NAVTEX messages always start with '>'
     uint32_t  currentHash = fnv1aHash(thisTextBlock);
     Serial.printf("We got the block of text. Size: %u\n", textBlock.length());
@@ -1623,14 +1601,12 @@ bool readNavtexText(std::string& thisTextBlock) {
       addToLog("<b>RECEIVE:</b>Navtex messages are unchanged.");
     };
     lastHash = currentHash;
-    thisTextBlock.clear();
     Serial.println("NAVTEX message received and processed.");
   }
   delay(10);
   Serial.println("Flushing readbuffer");
   while (Serial1.available()) {
     Serial1.read(); // Clear any remaining data in the buffer to avoid overflow
-    delay(5);
   }
   return freshData; /* Indicate we have to rebuild htmlNavtexMessageList */
 }
@@ -2000,19 +1976,12 @@ void loop() {
   if (xQueueReceive(uiCommandQueue, &loopCmd, 0) == pdTRUE) {
     switch (loopCmd.type) {
       case UI_COMMAND_RECEIVE: {
-        // First get rid of any previous output pending
-        while (Serial1.available()) {
-          Serial1.read(); // Clear any remaining data in the buffer to avoid overflow
-          delay(5);
-        }
         if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
           // We have to clear the receive buffer
           textBlock.clear();
           // Next, we require the receive buffer with $S
-          Serial1.println("$S");
           sendWsClientMessage("msgList", "<ul class='tabular-list'><li><article><h4>Resultaten Onderweg...</h4></li></ul>", loopCmd.clientId);
           // Allow the device to respond
-          delay(50);
           addToLog("<b>WEB-OUT:</b> Fetching Navtex Messages");
           bool rewriteHtmlNavtexMessageList = readNavtexText(textBlock);
           delay(1);
@@ -2058,8 +2027,31 @@ void loop() {
         break;
       }
       case UI_COMMAND_WRITE: {
-        Serial1.println(loopCmd.payload);
-        addToLog("<b>WEB-OUT:</b> " + String(loopCmd.payload));
+        if (xSemaphoreTake(htmlNavtexMessageListMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          // We have to clear the text block
+          textBlock.clear();
+          addToLog("<b>WEB-OUT:</b> Sending UART command " + String(loopCmd.payload));
+          Serial1.println(loopCmd.payload);
+          delay(10); // Allow the device to respond
+          functionEnteredTime = millis();
+          if (!Serial1.available()) {
+            Serial.println("Engaging data ready");
+            while (!Serial1.available()) {
+              if (millis() - functionEnteredTime > 10000) { // 10 seconds timeout
+                Serial.println("Timeout waiting for data on Serial1.");
+                addToLog("<b>UART:</b> Timeout waiting for Navtex response.");
+                break;
+              }
+            }
+          }
+          readUntilSequence(Serial1, textBlock);
+          std::string responseText = escapeThisHtml(textBlock);
+          sendWsClientResponse("writeResult", responseText.c_str(), loopCmd.requestId, loopCmd.clientId);
+          xSemaphoreGive(htmlNavtexMessageListMutex);
+        } else {
+          sendWsClientResponse("writeResult", "Vorige taak nog bezig, probeer later opnieuw.", loopCmd.requestId, loopCmd.clientId);
+          addToLog("<b>RECEIVE:</b> Previous task pending, retry later.");
+        }
         break;
       }
       case UI_COMMAND_RESTART: {
@@ -2070,14 +2062,7 @@ void loop() {
         break;
       }
     }
-  } else {
-    if (Serial1.available()) {
-      serial1In = Serial1.readStringUntil('\n');
-      serial1In.trim();
-      addToLog("<b>UART:</b> " + serial1In);
-    }
   }
-  delay(10);
   const unsigned long now = millis();
   // Check if we need to update the clock face
   if (now - timeWallClockCasted >= CLOCK_PUSH_INTERVAL_MS) {
