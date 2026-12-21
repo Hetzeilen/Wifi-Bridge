@@ -32,6 +32,7 @@
 #include <fmt.h>
 #include <Wire.h>
 #include <RTClib.h>
+//#include <Bme280.h>
 #include "station_selectors.h"  // the dependenct struct InputOptions is also used in other variables but stationSelectors
 
 const char*  clockFaces[] PROGMEM = {
@@ -71,6 +72,8 @@ typedef uint8_t UInt8;
 #define SDA 10              // I2C SDA pin voor RTC
 #define SCL 1               // I2C SCL pin voor RTC
 #define RTC_DS3231_ADDRESS 0x68 // I2C adres van de DS3231 RTC
+#define BME_280_ADDRESS 0x76 // I2C adres van de BME280 sensor
+#define SEALEVELPRESSURE_HPA (1013.25) // Standaard zeeniveau druk voor BME280
 
 // --- Hulpstructuren voor HTML formatting
 enum UiCommandType : uint8_t {
@@ -140,7 +143,7 @@ struct NavtexMessage {
 
 // --- CONFIGURATIE STRUCTUUR ---
 struct Config {
-  String version = "v2";
+  String version = "v3";
   String ssid = "navtex";
   String pass = "navtex78";
   String mdns = "navtex";
@@ -149,6 +152,7 @@ struct Config {
   String stopBits = "1"; // 1, 1.5, 2
   String dataBits = "8"; // 5, 6, 7, 8
   String hasRTC = "0"; // "0" = geen RTC, "1" = RTC aanwezig
+  String hasBME = "0"; // "0" = geen BMP280, "1" = BMP280 aanwezig
   String stationCodeToFilter = "T"; // Default to Oostende Radio
   String subjectIndicatorToFilter = "A"; // Default to Navigational Warnings
 } myCfg;
@@ -209,6 +213,7 @@ uint8_t bit_arret;
 uint8_t longueur_donnees;
 // Provide RealTime Clock DS3231 support via I2C
 RTC_DS3231 rtc;
+//Bme280TwoWire bme;
 AsyncWebServer server(80);
 AsyncWebSocket ws("/ws"); // Handle webSockets for asynchronous updates
 
@@ -455,6 +460,12 @@ function startLocalClock() {
   updateClock();
   clockRefreshInterval = window.setInterval(updateClock, 1000);
 }
+// Intentionally close socket when leaving page, like for /getclock or /device
+window.addEventListener("pagehide", () => {
+    if (socket) {
+        socket.close(1000, "Leaving page");
+    }
+});
 let socket; // Declare socket in a broader scope to allow reconnection
 let reconnectTimer = null;
 let nextRequestId = 1;
@@ -1167,6 +1178,12 @@ void saveToFlash() {
     } else {
       f.println("0"); // Default to "0" if invalid
     }
+    std::vector<String> validBMPStatus = {"0", "1"};
+    if (find(validBMPStatus.begin(), validBMPStatus.end(), myCfg.hasBME) != validBMPStatus.end()) {
+      f.println(myCfg.hasBME);
+    } else {
+      f.println("0"); // Default to "0" if invalid
+    }
     f.close();
     Serial.println("Configuration saved to flash.");
   }
@@ -1218,6 +1235,7 @@ void loadFromFlash() {
     myCfg.stopBits = f.readStringUntil('\n'); myCfg.stopBits.trim();
     myCfg.dataBits = f.readStringUntil('\n'); myCfg.dataBits.trim();
     myCfg.hasRTC = f.readStringUntil('\n'); myCfg.hasRTC.trim();
+    myCfg.hasBME = f.readStringUntil('\n'); myCfg.hasBME.trim();
     // For the moment, this version of myCfg does not store stationCodeToFilter nor subjectIndicatorToFilter
     myCfg.stationCodeToFilter = "T"; // Default to Oostende Radio
     myCfg.subjectIndicatorToFilter = "A"; // Default to Navigational Warnings
@@ -1306,12 +1324,24 @@ const String NORMAL_BG_COLOR = "#f4f7f6";
 bool readUntilSequence(HardwareSerial& serial,
                        std::string& result)
 {
-  String in = "";
-  while (serial.available()) {
-    in = serial.readStringUntil('\n');
-    result += in.c_str();  // original line remains unchanged
-    delay(5);
+  std::string lineBuffer; // create our own buffer
+  char c; // we will need it at 3 places
+  for (int maxLoop = 0; maxLoop < 16; ++maxLoop) {
+    while (serial.available()) {
+      c = serial.read();
+      if (c == '\n') {
+        result += lineBuffer.c_str();  // original line remains unchanged
+        lineBuffer.clear();
+      } else if (lineBuffer.size() < 512) { // Prevent buffer overflow
+        lineBuffer += c;
+      }
+      delay(2);
+    }
+    delay(4);
   }
+    Serial.printf("free heap=%u, largest=%u\n",
+          ESP.getFreeHeap(),
+          ESP.getMaxAllocHeap());
   return true;
 };
 
@@ -1545,13 +1575,13 @@ htmlDeviceHeader = R"rawliteral(
   </label>
   <div class="content"><p>
   <table><tbody><tr><th>Configuratie</th></tr>
-    <tr><td><div class='box'><button onclick='window.location=\"/getclock\"'> <span id='clockFace'>)rawliteral" + thisWallClock + R"rawliteral(</span> </button></div></td><td>Versie:</td><td>)rawliteral" + myCfg.version + R"rawliteral(</td></tr>
+    <tr><td><div class='box'><button onclick='window.location="/getclock"'> <span id='clockFace'>)rawliteral" + thisWallClock + R"rawliteral(</span> </button></div></td><td>Versie:</td><td>)rawliteral" + myCfg.version + R"rawliteral(</td></tr>
     <tr><td>Communicatie:</td><td>BaudRate:</td><td>)rawliteral" + String(myCfg.baud) + R"rawliteral(</td></tr>
     <tr><td></td><td>Data Bits:</td><td>)rawliteral" + myCfg.dataBits + R"rawliteral(</td></tr>
     <tr><td></td><td>Parity:</td><td>)rawliteral" + myCfg.parity + R"rawliteral(</td></tr>
     <tr><td></td><td>Stop Bits:</td><td>)rawliteral" + myCfg.stopBits + R"rawliteral(</td></tr>
     </tbody>
-  </table><div class='box'><button onclick='window.location=\"/device\"'>Wijzig</button></div></p>
+  </table><div class='box'><button onclick='window.location="/device"'>Wijzig</button></div></p>
 </div>
 </div>
 )rawliteral";
@@ -1560,9 +1590,18 @@ htmlDeviceHeader = R"rawliteral(
 
 bool readNavtexText(std::string& thisTextBlock) {
   bool freshData = false;
+  Serial.println("Flushing readbuffer before requesting NAVTEX block");
+  while (Serial1.available()) {
+    Serial1.read(); // Clear any remaining data in the buffer to avoid overflow
+    delay(2);
+  }
   Serial1.println("$S");
-  delay(10);
-  if (readUntilSequence(Serial1, thisTextBlock)) {
+  delay(25);
+  bool readSuccess = false;
+  for (int outerLoop = 0; outerLoop < 4; ++outerLoop) {
+    readSuccess = readUntilSequence(Serial1, thisTextBlock);
+  }
+  if (readSuccess) {
   // NAVTEX messages always start with '>'
     uint32_t  currentHash = fnv1aHash(thisTextBlock);
     Serial.printf("We got the block of text. Size: %u\n", textBlock.length());
@@ -1607,7 +1646,9 @@ bool readNavtexText(std::string& thisTextBlock) {
   Serial.println("Flushing readbuffer");
   while (Serial1.available()) {
     Serial1.read(); // Clear any remaining data in the buffer to avoid overflow
+    delay(1);
   }
+  thisTextBlock.clear(); // Clear the text block after processing to free memory
   return freshData; /* Indicate we have to rebuild htmlNavtexMessageList */
 }
 
@@ -1687,6 +1728,30 @@ void systemConfig() {
   delay(500);
 }
 
+bool findI2Cdevice(const uint8_t address, const std::string& deviceName) {
+  Wire.beginTransmission(address);
+  byte I2C_endTransmission = Wire.endTransmission();
+  bool device_status = (I2C_endTransmission == 0) ? true : false; // 0 = device gevonden, 1 of andere waarde = device niet gevonden
+  if (!device_status) {
+    Serial.printf("%s niet gevonden op I2C bus\n", deviceName.c_str());
+    addToLog("device niet gevonden op I2C bus");
+  } else {
+    Serial.printf("%s gevonden op I2C bus\n", deviceName.c_str());
+    addToLog("device gevonden op I2C bus");
+  }
+  // temporarily scan them
+  for (uint8_t address = 1; address < 127; address++) {
+    Wire.beginTransmission(address);
+
+    uint8_t error = Wire.endTransmission();
+
+    if (error == 0) {
+        Serial.printf("Found I2C device: 0x%02X\n", address);
+    }
+  }
+  return device_status;
+}
+
 // --- SETUP ---
 void setup() {
   lastHash = 0; /* Explicitely set lastHash to start value */
@@ -1725,16 +1790,7 @@ void setup() {
   loadFromFlash(); // Laad configuratie van flash, vult myCfg en bouwt HTML componenten op basis van configuratie
   // RTC Initialisatie
   Wire.begin(SDA, SCL);
-  Wire.beginTransmission(RTC_DS3231_ADDRESS);
-  byte RTC_endTransmission = Wire.endTransmission();
-  bool RTC_status = (RTC_endTransmission == 0) ? true : false; // 0 = RTC gevonden, 1 of andere waarde = RTC niet gevonden
-  if (!RTC_status) {
-    Serial.println("RTC niet gevonden op I2C bus");
-    addToLog("RTC niet gevonden op I2C bus");
-  } else {
-    Serial.println("RTC gevonden op I2C bus");
-    addToLog("RTC gevonden op I2C bus");
-  }
+  bool RTC_status = findI2Cdevice(RTC_DS3231_ADDRESS, "RTC");
   signalHardwareChange = false; // Variabele om aan te geven dat er nieuwe hardware is gedetecteerd, kan later worden gebruikt voor notificaties
   if (myCfg.hasRTC == "1" && !RTC_status) {
     // Als de configuratie aangeeft dat er een RTC is, maar we kunnen deze niet bereiken, log dan een fout
@@ -1753,7 +1809,7 @@ void setup() {
     Serial.println("RTC niet gevonden");
     addToLog("RTC niet gevonden");
     myCfg.hasRTC = "0"; // Update configuratie alsnog RTC niet gevonden
-
+    
   } else {
     if (rtc.lostPower()) {
       Serial.println("RTC heeft stroom verloren, tijd opnieuw instellen.");
@@ -1768,6 +1824,25 @@ void setup() {
       addToLog("RTC tijd niet gesynchroniseerd");
     }
   }
+
+  //bool BME_status = findI2Cdevice(BMP280_ADDRESS, "BME");
+  // bool BME_status =  findI2Cdevice(BME_280_ADDRESS, "BME");
+  bool BME_status = false;
+  if (myCfg.hasBME == "1" && !BME_status) {
+    // Als de configuratie aangeeft dat er een BME280 is, maar we kunnen deze niet bereiken, log dan een fout
+    Serial.println("Configuratie geeft aan dat er een BME280 is, maar deze is niet bereikbaar.");
+    addToLog("Configuratie geeft aan dat er een BME280 is, maar deze is niet bereikbaar.");
+    signalHardwareChange = true; // We geven aan dat de hardware niet meer bereikbaar is
+  } else if (myCfg.hasBME == "0" && BME_status) {
+    // Als de configuratie aangeeft dat er geen BME280 is, maar we kunnen er wel een bereiken, log dan een waarschuwing
+    Serial.println("Nieuw apparaat (BME280) gevonden.)");
+    addToLog("Nieuw apparaat (BME280) gevonden.");
+    signalHardwareChange = true; // Deze variabele kan later worden gebruikt om gebruikers te informeren over nieuwe hardware detectie, bijvoorbeeld via een melding op de webinterface
+  }
+  myCfg.hasBME = (BME_status) ? "1" : "0"; // Update configuratie op basis van BME280 detectie
+
+  // bme.begin(Bme280TwoWireAddress::Primary);
+
   if (signalHardwareChange) {
     saveToFlash(); // Sla de bijgewerkte configuratie op als er een verandering in hardware status is gedetecteerd
     signalHardwareChange = false; // Reset de hardware change indicator
@@ -1791,16 +1866,20 @@ void setup() {
     addToLog("Ga naar 192.168.4.1 en verbind met 'C3-SAFE-MODE' (WW: 12345678)");
     Serial.println("Ga naar 192.168.4.1 en verbind met 'C3-SAFE-MODE' (WW: 12345678)");
   } else {
-    WiFi.softAP(myCfg.ssid.c_str(), myCfg.pass.c_str());
-    MDNS.begin(myCfg.mdns.c_str());
-    WiFi.setTxPower(WIFI_POWER_8_5dBm);
-    int retry = 0;
-    while (!WiFi.softAPSSID().equals(myCfg.ssid) && retry < 40) {
-      Serial.print(".");
-      delay(1200); retry++;
+    if (!WiFi.softAP(myCfg.ssid.c_str(), myCfg.pass.c_str())) {
+      addToLog("WiFi AP failed to start");
+      Serial.println("WiFi AP failed to start");
+    } else {
+      WiFi.setTxPower(WIFI_POWER_8_5dBm);
+      if (!MDNS.begin(myCfg.mdns.c_str())) {
+        addToLog("WiFi available, but mDNS failed to start");
+        Serial.println("WiFi available, but mDNS failed to start");
+      } else {
+        String mdnsStatus = "mDNS available! Browser: http://" + myCfg.mdns + ".local";
+        addToLog(mdnsStatus);
+        Serial.println(mdnsStatus);
+      }
     }
-    addToLog("WiFi available! Browser: http://" + myCfg.mdns + ".local");
-    Serial.println("WiFi available! Browser: http://" + myCfg.mdns + ".local");
   }
 
   ws.onEvent(onWsEvent);
@@ -2032,7 +2111,6 @@ void loop() {
           textBlock.clear();
           addToLog("<b>WEB-OUT:</b> Sending UART command " + String(loopCmd.payload));
           Serial1.println(loopCmd.payload);
-          delay(10); // Allow the device to respond
           functionEnteredTime = millis();
           if (!Serial1.available()) {
             Serial.println("Engaging data ready");
