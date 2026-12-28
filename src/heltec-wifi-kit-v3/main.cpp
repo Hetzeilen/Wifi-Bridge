@@ -66,11 +66,7 @@ struct tm timeInfo;
 typedef uint8_t UInt8;
 
 // --- HARDWARE PIN DEFINITIES ---
-#define BOOT_BUTTON_PIN 9   // De fysieke BOOT knop op de C3 SuperMini
-#define UART1_RX 6          // Standaard RX pin voor externe hardware
-#define UART1_TX 7          // Standaard TX pin voor externe hardware
-#define SDA 10              // I2C SDA pin voor RTC
-#define SCL 1               // I2C SCL pin voor RTC
+#include "heltec_v3_pins.h"
 #define RTC_DS3231_ADDRESS 0x68 // I2C adres van de DS3231 RTC
 #define BME_280_ADDRESS 0x76 // I2C adres van de BME280 sensor
 #define SEALEVELPRESSURE_HPA (1013.25) // Standaard zeeniveau druk voor BME280
