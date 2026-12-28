@@ -32,7 +32,7 @@
 #include <fmt.h>
 #include <Wire.h>
 #include <RTClib.h>
-//#include <Bme280.h>
+#include <Bme280.h>
 #include "station_selectors.h"  // the dependenct struct InputOptions is also used in other variables but stationSelectors
 
 const char*  clockFaces[] PROGMEM = {
@@ -213,7 +213,7 @@ uint8_t bit_arret;
 uint8_t longueur_donnees;
 // Provide RealTime Clock DS3231 support via I2C
 RTC_DS3231 rtc;
-//Bme280TwoWire bme;
+Bme280TwoWire bme;
 AsyncWebServer server(80);
 AsyncWebSocket ws("/ws"); // Handle webSockets for asynchronous updates
 
@@ -233,6 +233,8 @@ std::string globalWallClock; // Elke keer dat we CastWallClock() gebruiken vange
 
 unsigned long timeWallClockCasted = 0; // We remmen het tonen van de muurklok af (vanuit loop)
 const unsigned long CLOCK_PUSH_INTERVAL_MS = 60000; // Push wall clock update every 60 seconds
+unsigned long timeBMERead = 0; // We remmen het lezen van de BME280 af (vanuit loop)
+const unsigned long BME_READ_INTERVAL_MS = 300000; // Push wall clock update every 5 minutes
 String htmlHeaderString PROGMEM = "<!DOCTYPE html><html lang=nl><head><title>Navtex Bridge</title><link rel='icon' type='image/x-icon' href='/favicon.ico'><meta name='viewport' charset='UTF-8' content='width=device-width, initial-scale=1'>";; // Globale variabele om de HTML header op te slaan
 String htmlCSS PROGMEM = R"rawliteral(
   <style>
@@ -1315,6 +1317,18 @@ std::string castWallClockTime() {
   return wallClock;
 }
 
+// Read out BME temperature, pressure and humidity
+void ReadBME280() {
+  auto temperature = String(bme.getTemperature()) + " °C";
+  auto pressure = String(bme.getPressure() / 100.0) + " hPa";
+  auto humidity = String(bme.getHumidity()) + " %";
+
+  String measurements = temperature + ", " + pressure + ", " + humidity;
+  Serial.println(measurements);
+
+  return;
+}
+
 // --- WEB INTERFACE HTML ---
 const String UI_SAFE_MODE_DESC = "Verbonden via Access Point (192.168.4.1)";
 const String SAFE_MODE_BG_COLOR = "#fff0f0";
@@ -1325,8 +1339,9 @@ bool readUntilSequence(HardwareSerial& serial,
                        std::string& result)
 {
   std::string lineBuffer; // create our own buffer
+  lineBuffer.reserve(513); // reserve space for 512 chars + null terminator
   char c; // we will need it at 3 places
-  for (int maxLoop = 0; maxLoop < 16; ++maxLoop) {
+  for (int maxLoop = 0; maxLoop < 8; ++maxLoop) {
     while (serial.available()) {
       c = serial.read();
       if (c == '\n') {
@@ -1334,7 +1349,7 @@ bool readUntilSequence(HardwareSerial& serial,
         lineBuffer.clear();
       } else if (lineBuffer.size() < 512) { // Prevent buffer overflow
         lineBuffer += c;
-      }
+      };
       delay(2);
     }
     delay(4);
@@ -1596,9 +1611,20 @@ bool readNavtexText(std::string& thisTextBlock) {
     delay(2);
   }
   Serial1.println("$S");
-  delay(25);
+  functionEnteredTime = millis();
+  if (!Serial1.available()) {
+    Serial.println("Engaging data ready");
+    while (!Serial1.available()) {
+      if (millis() - functionEnteredTime > 10000) { // 10 seconds timeout
+        Serial.println("Timeout waiting for data on Serial1.");
+        addToLog("<b>UART:</b> Timeout waiting for Navtex response.");
+        break;
+      }
+      delay(4);
+    }
+  }
   bool readSuccess = false;
-  for (int outerLoop = 0; outerLoop < 4; ++outerLoop) {
+  for (int outerLoop = 0; outerLoop < 2; ++outerLoop) {
     readSuccess = readUntilSequence(Serial1, thisTextBlock);
   }
   if (readSuccess) {
@@ -1646,7 +1672,6 @@ bool readNavtexText(std::string& thisTextBlock) {
   Serial.println("Flushing readbuffer");
   while (Serial1.available()) {
     Serial1.read(); // Clear any remaining data in the buffer to avoid overflow
-    delay(1);
   }
   thisTextBlock.clear(); // Clear the text block after processing to free memory
   return freshData; /* Indicate we have to rebuild htmlNavtexMessageList */
@@ -1728,9 +1753,38 @@ void systemConfig() {
   delay(500);
 }
 
+void recoverI2C() {
+  pinMode(SDA, INPUT_PULLUP);
+  pinMode(SCL, OUTPUT);
+  digitalWrite(SCL, HIGH);
+  delay(5);
+
+  // if SDA is held LOW by a slave device, pulse SCL up to 9 times to release it
+  if (digitalRead(SDA) == LOW) {
+    for (int i = 0; i < 9; i++) {
+      digitalWrite(SCL, LOW);
+      delayMicroseconds(10);
+      digitalWrite(SCL, HIGH);
+      delayMicroseconds(10);
+      if (digitalRead(SDA) == HIGH) break;
+    }
+  }
+  // Generate a STOP condition
+  pinMode(SDA, OUTPUT);
+  digitalWrite(SDA, LOW);
+  delayMicroseconds(10);
+  digitalWrite(SCL, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(SDA, HIGH);
+  delayMicroseconds(10);
+}
+
 bool findI2Cdevice(const uint8_t address, const std::string& deviceName) {
+  if (deviceName == "BME") {
+    return true;
+  }
   Wire.beginTransmission(address);
-  byte I2C_endTransmission = Wire.endTransmission();
+  uint8_t I2C_endTransmission = Wire.endTransmission();
   bool device_status = (I2C_endTransmission == 0) ? true : false; // 0 = device gevonden, 1 of andere waarde = device niet gevonden
   if (!device_status) {
     Serial.printf("%s niet gevonden op I2C bus\n", deviceName.c_str());
@@ -1754,10 +1808,12 @@ bool findI2Cdevice(const uint8_t address, const std::string& deviceName) {
 
 // --- SETUP ---
 void setup() {
+  recoverI2C();
   lastHash = 0; /* Explicitely set lastHash to start value */
   runOnce = true;
   textBlock.reserve(MAX_NAVTEX_BLOCK_SIZE);
   timeWallClockCasted = millis();
+  timeBMERead = millis(); // Initialize BME280 read timer
   globalWallClock.reserve(26); // Reserveer geheugen voor de wall clock string
   globalWallClock = castWallClockTime(); // Verstekwaarde voor de clock face
   wsJsonDocMutex = xSemaphoreCreateMutex();
@@ -1789,7 +1845,13 @@ void setup() {
 
   loadFromFlash(); // Laad configuratie van flash, vult myCfg en bouwt HTML componenten op basis van configuratie
   // RTC Initialisatie
+  // Recover I2C
+  Serial.println("Recover I2C");
+  recoverI2C();
+  Serial.println("Begin Wire");
   Wire.begin(SDA, SCL);
+
+  Serial.println("Begin RTC");
   bool RTC_status = findI2Cdevice(RTC_DS3231_ADDRESS, "RTC");
   signalHardwareChange = false; // Variabele om aan te geven dat er nieuwe hardware is gedetecteerd, kan later worden gebruikt voor notificaties
   if (myCfg.hasRTC == "1" && !RTC_status) {
@@ -1825,9 +1887,9 @@ void setup() {
     }
   }
 
-  //bool BME_status = findI2Cdevice(BMP280_ADDRESS, "BME");
+  Serial.println("Begin BME");
+    bool BME_status = false;
   // bool BME_status =  findI2Cdevice(BME_280_ADDRESS, "BME");
-  bool BME_status = false;
   if (myCfg.hasBME == "1" && !BME_status) {
     // Als de configuratie aangeeft dat er een BME280 is, maar we kunnen deze niet bereiken, log dan een fout
     Serial.println("Configuratie geeft aan dat er een BME280 is, maar deze is niet bereikbaar.");
@@ -1840,8 +1902,14 @@ void setup() {
     signalHardwareChange = true; // Deze variabele kan later worden gebruikt om gebruikers te informeren over nieuwe hardware detectie, bijvoorbeeld via een melding op de webinterface
   }
   myCfg.hasBME = (BME_status) ? "1" : "0"; // Update configuratie op basis van BME280 detectie
-
-  // bme.begin(Bme280TwoWireAddress::Primary);
+  if (BME_status) {
+    Serial.println("Start BME");
+    bme.begin(Bme280TwoWireAddress::Primary);
+    bme.setSettings(Bme280Settings::indoor());
+    delay(20000);
+  } else {
+    Serial.println("No BME");
+  }
 
   if (signalHardwareChange) {
     saveToFlash(); // Sla de bijgewerkte configuratie op als er een verandering in hardware status is gedetecteerd
@@ -2149,6 +2217,13 @@ void loop() {
     globalWallClock = castWallClockTime(); // Update global variable with current time and clock emoji
     // clock will be updated from browser side, so no need to push it from here
     //sendWsMessage("clockFace", globalWallClock.c_str());
+  }
+  if (now - timeBMERead >= BME_READ_INTERVAL_MS) {
+    timeBMERead = now;
+    // Read out BME but only if needed (each 5 minutes)
+    if (myCfg.hasBME == "1") {
+      ReadBME280();
+    }
   }
   // Dubbele functionaliteit op BOOT knop: korte druk voor herstart, lange druk voor safe mode toggle
   buttonState = digitalRead(BOOT_BUTTON_PIN);
