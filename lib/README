@@ -25,7 +25,10 @@ For example, see a structure of the following two libraries `Foo` and `Bar`:
 |
 |- platformio.ini
 |--src
-   |- main.c
+   |--esp32-C-supermini
+      |- main.c
+   |--heltec-wifi-kit-v3
+      |- main.c
 
 and a contents of `src/main.c`:
 ```
